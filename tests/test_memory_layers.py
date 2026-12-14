@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """三层记忆：向量索引 / 遗忘曲线 / 分层门面 / Provider 与 User Message 注入。"""
+import datetime
 import math
 
 import pytest
@@ -120,18 +121,28 @@ def test_layers_snapshot_and_search_all(layers):
 def test_decay_forgets_stale_episodic_keeps_semantic(layers):
     rec_ep = layers.remember_episodic("三个月前的一次失败经验")
     rec_se = layers.remember_semantic("核心事实：引用必须可定位")
-    # 人为把两条都调到很久以前 + 低稳定度
-    for rec in (rec_ep, rec_se):
-        rec.stability = 0.1
-        rec.last_access = "2020-01-01T00:00:00"
-    layers.store._flush()
-    result = layers.decay(threshold=0.05)
+    result = layers.decay(threshold=0.05, now=datetime.datetime.now() + datetime.timedelta(days=90))
     assert rec_ep.id in result["forgotten_episodic"]
     assert layers.store.get(rec_ep.id) is None        # 经验被遗忘（物理删除）
     assert layers.store.get(rec_se.id) is not None    # 事实保留（只降权不删）
 
 
 # ---- Provider 抽象与 Prompt Cache 友好注入 ----
+
+def test_layers_rebuild_and_refresh_from_json(layers):
+    semantic = layers.remember_semantic("写报告请使用中文")
+    episodic = layers.remember_episodic("交付前核对引用")
+    layers.remember_working("此任务临时草稿")
+
+    restored = MemoryLayers(store=LongTermStore(layers.store.path), index=HashingVectorIndex())
+    assert restored.snapshot()["vector_count"] == 2
+    assert restored.working.dump() == []
+    assert [record.id for record in restored.semantic.search("写报告请使用中文")] == [semantic.id]
+    assert [record.id for record in restored.episodic.search("交付前核对引用")] == [episodic.id]
+    assert layers.store.forget(episodic.id)
+    assert restored.episodic.search("交付前核对引用") == []
+    assert restored.snapshot()["vector_count"] == 1
+
 
 def test_layered_provider_renders_layers(layers):
     layers.remember_semantic("报告里的推断必须标注〔推断〕标签")

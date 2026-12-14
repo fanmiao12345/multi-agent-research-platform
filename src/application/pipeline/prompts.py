@@ -111,7 +111,9 @@ def build_outline_messages(goal: str, material_block: str,
 # ---- 初稿（S3-06/02） ---------------------------------------------------
 def build_draft_messages(goal: str, outline_block: str, material_block: str,
                          previous_report: str = "", revision_notes: str = "",
-                         requirements_block: str = "") -> list[dict]:
+                         requirements_block: str = "", experience_notes: str = "",
+                         preference_notes: str = "") -> list[dict]:
+    """构造初稿或修订提示，返回 system/user 两条消息。"""
     schema = '{"report_markdown":"完整 Markdown 报告正文（含标题）"}'
     extra = ""
     if previous_report:
@@ -139,6 +141,10 @@ def build_draft_messages(goal: str, outline_block: str, material_block: str,
            "引号等特殊字符无需转义（JSON 字符串内直接写中文标点）。"
            + JSON_RULE + f" 输出结构：{schema}"),
         _u(_join_blocks(f"任务目标：{goal}", requirements_block,
+                        f"历史写作偏好（当前任务要求优先）：\n{preference_notes}"
+                        if preference_notes else "",
+                        f"历史写作检查建议（仅供参考，当前任务要求优先）：\n{experience_notes}"
+                        if experience_notes else "",
                         f"提纲：\n{outline_block}", f"素材包：\n{material_block}")
            + extra),
     ]

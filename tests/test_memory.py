@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -14,6 +15,7 @@ from src.harness.memory.knowledge import load_documents, retrieve
 from src.harness.memory.long_term import (KIND_EPISODIC, KIND_SEMANTIC,
                                           LongTermStore)
 from src.harness.memory.policy import should_write
+from src.harness.memory.semantic import summarize_preferences
 from src.llm.mock import MockLLM
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -97,6 +99,31 @@ def test_store_persists_to_disk(store):
 
 
 # ---------- 68-70 kinds 已由字段承载；search(kind) 过滤 ----------
+def test_concurrent_store_writes_and_reinforcement(tmp_path):
+    path = tmp_path / "memory.json"
+    reader = LongTermStore(path)
+    seed = reader.remember(KIND_SEMANTIC, "复查章节")
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        writes = [pool.submit(LongTermStore(path).remember, KIND_EPISODIC, text,
+                              deduplicate=True) for text in ("查引文", "检查提纲", "检查提纲")]
+        for write in writes:
+            write.result()
+    assert {record.content for record in reader.list()} == {"复查章节", "查引文", "检查提纲"}
+    assert len(reader.list()) == 3
+    assert LongTermStore(path).forget(seed.id)
+    assert reader.reinforce([seed]) == []
+
+
+def test_corrupt_store_is_preserved(tmp_path):
+    path = tmp_path / "memory.json"
+    path.write_text("[", encoding="utf-8")
+    store = LongTermStore(path)
+    assert store.list() == []
+    with pytest.raises(ValueError):
+        store.remember(KIND_SEMANTIC, "偏好")
+    assert path.read_text(encoding="utf-8") == "["
+
+
 def test_kind_filter():
     path = os.path.join(ROOT, "workspaces", "_t_kind_" + uuid.uuid4().hex[:6], "m.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -110,6 +137,23 @@ def test_kind_filter():
 
 
 # ---------- 71 Write Policy ----------
+@pytest.mark.parametrize("task, expected", [
+    ("帮我写个提纲。我习惯先给结论再补依据。", ["用户偏好：先给结论再补依据"]),
+    ("我写研究报告用中文，先帮我列一下提纲。", ["用户偏好（写研究报告）：用中文"]),
+    ("我们团队的报告统一采用作者年份引用格式。", ["项目约定（报告）：采用作者年份引用格式"]),
+    ("我通常用“中文”写报告。", ["用户偏好：用“中文”写报告"]),
+    ("I usually write reports in English.", ["用户偏好：write reports in English"]),
+    ("这一份报告用英文，今天先交草稿。", []),
+    ("请举例，例如，我习惯先列提纲。", []),
+    ("请翻译这句话：“我习惯先给结论”。", []),
+    ("原文：\n我通常用中文写报告。", []),
+    ("我习惯用中文写报告。不要自动保存。", []),
+    ("我通常把 API Key 放在本地配置中。", []),
+])
+def test_semantic_memory_summarizes_stable_user_statements(task, expected):
+    assert summarize_preferences(task) == expected
+
+
 def test_write_policy():
     ok, reason = should_write("semantic", explicit=True)
     assert ok and "明确要求" in reason

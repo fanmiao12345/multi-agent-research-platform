@@ -72,6 +72,8 @@ class Settings:
     trace_level: str = field(default_factory=lambda: _env("TRACE_LEVEL", "INFO").upper())
     workspace_dir: Path = field(
         default_factory=lambda: PROJECT_ROOT / _env("WORKSPACE_DIR", "workspaces"))
+    research_auto_memory: bool = field(default_factory=lambda:
+        _env("RESEARCH_AUTO_MEMORY", "true").strip().lower() in ("1", "true", "yes", "on"))
     # B4 搜索网关（S2-03/04）：未配置即禁用；配置后由实施按官方接口核验再接入
     search_provider: str = field(default_factory=lambda: _env("SEARCH_PROVIDER", ""))
     search_api_key: str = field(default_factory=lambda: _env("SEARCH_API_KEY", ""), repr=False)

@@ -7,6 +7,7 @@ import pytest
 
 from config.settings import Settings
 from src.graph.state import new_state
+from src.harness.memory.long_term import KIND_SEMANTIC, LongTermStore
 from src.harness.runtime import termination
 from src.harness.runtime.agent_runtime import AgentRuntime
 from src.harness.runtime.lifecycle import (CANCELLED, COMPLETED, CREATED,
@@ -96,6 +97,67 @@ def test_runtime_loop_guard_with_neverending_stub(tmp_workspace):
     # run.json 与 trace.jsonl 都在
     for name in ("run.json", "trace.jsonl"):
         assert os.path.exists(os.path.join(outcome.workspace_dir, name))
+
+
+def test_explicit_memory_is_deduplicated_filtered_and_workspace_scoped(tmp_path):
+    runtime = AgentRuntime(MockLLM(), settings=Settings(workspace_dir=tmp_path / "default"))
+    workspace = tmp_path / "active"
+    context = RuntimeContext.from_settings(workspace_path=workspace)
+    runtime.run_task("请记住：报告优先使用中文", context)
+    runtime.run_task("请记住：报告优先使用中文", context)
+    runtime.run_task("请记住：API Key 仅作测试占位", context)
+    runtime.run_task("引用原文：请记住这段内容", context)
+    runtime.run_task("请记住：工作台优先", context.with_updates(memory_enabled=False))
+    store = LongTermStore(workspace / "memory_store.json")
+    assert [record.content for record in store.list(KIND_SEMANTIC)] == ["报告优先使用中文"]
+    assert not (tmp_path / "default" / "memory_store.json").exists()
+
+
+def test_runtime_learns_semantic_memory_without_explicit_command(tmp_path):
+    class SuccessStub(LLMAdapter):
+        model_name = "stub-learn-semantic-memory"
+
+        def chat(self, messages, tools=None):
+            self.messages = messages
+            return ChatResult(content="收到")
+
+    context = RuntimeContext.from_settings(workspace_path=tmp_path)
+    task = "帮我列个提纲。我习惯用中文写研究报告。"
+    runtime = AgentRuntime(SuccessStub())
+    for request in (task, task, "这次请用英文写报告。"):
+        assert runtime.run_task(request, context).termination_reason == termination.SUCCESS
+    runtime.run_task("我的文档统一采用短标题。", context.with_updates(memory_enabled=False))
+    store = LongTermStore(tmp_path / "memory_store.json")
+    [record] = store.list(KIND_SEMANTIC)
+    assert record.content == "用户偏好：用中文写研究报告"
+    assert record.source.startswith("auto-semantic:")
+    adapter = SuccessStub()
+    AgentRuntime(adapter).run_task("帮我写研究报告。", context)
+    assert any(record.content in (message.get("content") or "") for message in adapter.messages)
+
+
+def test_working_context_is_shared_only_within_workspace_thread(tmp_path):
+    class CapturingStub(LLMAdapter):
+        model_name = "stub-capture-working-memory"
+
+        def __init__(self):
+            self.messages = []
+
+        def chat(self, messages, tools=None):
+            self.messages.append(messages)
+            return ChatResult(content="收到")
+
+    adapter = CapturingStub()
+    runtime = AgentRuntime(adapter)
+    context = RuntimeContext.from_settings(workspace_path=tmp_path / "first",
+                                           thread_id="conversation", memory_enabled=False)
+    runtime.run_task("第一轮临时上下文", context)
+    runtime.run_task("同一会话继续讨论", context)
+    runtime.run_task("另一工作区的新任务", context.with_updates(workspace_path=tmp_path / "second"))
+    assert any("第一轮临时上下文" in (message.get("content") or "")
+               for message in adapter.messages[1])
+    assert all("第一轮临时上下文" not in (message.get("content") or "")
+               for message in adapter.messages[2])
 
 
 def test_runtime_mock_converges(tmp_workspace):

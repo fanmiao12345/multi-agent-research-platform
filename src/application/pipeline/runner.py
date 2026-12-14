@@ -82,7 +82,8 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
                           should_stop=None, stage_hook=None,
                           initial_draft: str | None = None,
                           hard_requirements: HardRequirements | None = None,
-                          delivery_kind: str = "auto", repair_callback=None) -> PipelineResult:
+                          delivery_kind: str = "auto", repair_callback=None,
+                          experience_notes: str = "", preference_notes: str = "") -> PipelineResult:
     """执行整条链并返回结果；阶段快照写 pipeline.json。
 
     initial_draft：改稿模式（S5-04 单次改稿）——以给定原稿为上一稿，
@@ -338,7 +339,7 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
                     sections.append(OutlineSection(name))
             analysis = run_draft_stage(
                 llm, goal, sections, "分析", pack.as_dict(),
-                requirements_block=requirements_block)
+                requirements_block=requirements_block, preference_notes=preference_notes)
             artifact = artifacts.save("analysis", analysis,
                                       producer="pipeline-analysis")
             # O-19b：短交付此前无审校层（T08/T11 实录：写作完直接判 accepted，
@@ -390,7 +391,7 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
                     llm, goal, sections, "分析", pack.as_dict(),
                     previous_report=analysis,
                     issues_block=format_issues(issues),
-                    requirements_block=requirements_block)
+                    requirements_block=requirements_block, preference_notes=preference_notes)
                 artifact = artifacts.save("analysis", analysis,
                                           producer="pipeline-analysis",
                                           parent_version=_version_of(
@@ -478,7 +479,8 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
                                      issues_block=("请按任务要求修改这份原稿，"
                                                    "保留可用引用并修正/删除不再受支持的表述。"
                                                    if base else ""),
-                                     requirements_block=requirements_block)
+                                     requirements_block=requirements_block,
+                                     experience_notes=experience_notes, preference_notes=preference_notes)
             artifact = artifacts.save("report", report,
                                       producer="pipeline-writer")
             write_json(_cp_path(job_dir, "draft"), {"text": report})
@@ -525,6 +527,9 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
             issues = program + model_issues
             final_issues = issues
             review_payload = {"schema_version": 1, "round": round_index + 1,
+                              "draft_artifact_id": result.final_artifact_id,
+                              "program_error_codes": sorted({issue.code for issue in program
+                                                             if issue.severity == "error"}),
                               "verdict": verdict,
                               "issues": [i.as_dict() for i in issues]}
             review_artifact = artifacts.save(
@@ -541,7 +546,8 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
                                      pack.as_dict(),
                                      previous_report=report,
                                      issues_block=format_issues(issues),
-                                     requirements_block=requirements_block)
+                                     requirements_block=requirements_block,
+                                     experience_notes=experience_notes, preference_notes=preference_notes)
             draft_artifact = artifacts.save("report", report,
                                             producer="pipeline-writer",
                                             parent_version=_version_of(

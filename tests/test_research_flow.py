@@ -9,7 +9,9 @@ from pathlib import Path
 import pytest
 
 from src.application.request import TaskRequest
-from src.application.research import ResearchApplication
+from config.settings import Settings
+from src.application.research import ResearchApplication, resume_research_job
+from src.harness.memory.long_term import KIND_EPISODIC, LongTermStore
 from src.llm.base import ChatResult
 
 
@@ -78,6 +80,122 @@ class FlowBrain:
                 lines.append("")
             return _json.dumps({"report_markdown": "\n".join(lines)}, ensure_ascii=False)
         return _json.dumps({"issues": [], "verdict": "accepted"})  # review
+
+
+class RepairBrain(FlowBrain):
+    def __init__(self, *, fail_every_draft=False):
+        super().__init__()
+        self.fail_every_draft = fail_every_draft
+        self.initial_prompts = []
+
+    def _reply(self, purpose, user):
+        response = super()._reply(purpose, user)
+        if purpose == "draft" and self._draft_count == 1:
+            self.initial_prompts.append(user)
+        if purpose == "draft" and (self._draft_count == 1 or self.fail_every_draft):
+            draft = json.loads(response)
+            draft["report_markdown"] += "\n未核实引用 [E-999]。"
+            return json.dumps(draft, ensure_ascii=False)
+        return response
+
+
+def test_verified_repair_is_recalled_and_forget_survives_replay(tmp_path):
+    settings = Settings(research_auto_memory=True)
+    request = TaskRequest("写一份资料报告", flow="research", delivery_kind="report",
+                          texts=("资料一为可核查的记录。\n资料二提供相关说明。",))
+    outcome = ResearchApplication(request, settings=settings, llm=RepairBrain(),
+                                  workspace_root=tmp_path).run()
+    assert outcome.draft_level == "accepted" and outcome.revised_rounds == 1
+    job_dir = tmp_path / "jobs" / outcome.root_job_id
+    audit = json.loads((job_dir / "memory.json").read_text(encoding="utf-8"))
+    memory_store = LongTermStore(tmp_path / "memory_store.json")
+    records = memory_store.list(KIND_EPISODIC)
+    assert len(records) == 1 and records[0].id == audit["memory_id"]
+    assert audit["rule"] == "citation" and "E-999" not in records[0].content
+
+    downstream = RepairBrain()
+    ResearchApplication(request, settings=settings, llm=downstream, workspace_root=tmp_path).run()
+    assert records[0].content in downstream.initial_prompts[0]
+    assert [record.id for record in memory_store.list()] == [records[0].id]
+
+    resumed = resume_research_job(workspace_root=tmp_path, job_id=outcome.root_job_id,
+                                  settings=settings, llm=FlowBrain())
+    assert resumed.draft_level == "accepted"
+    assert [record.id for record in memory_store.list()] == [records[0].id]
+    assert memory_store.forget(records[0].id)
+    resume_research_job(workspace_root=tmp_path, job_id=outcome.root_job_id,
+                        settings=settings, llm=FlowBrain())
+    assert memory_store.list() == []
+
+    downstream = RepairBrain(fail_every_draft=True)
+    incomplete = ResearchApplication(request, settings=settings, llm=downstream,
+                                     workspace_root=tmp_path).run()
+    assert incomplete.draft_level == "draft" and memory_store.list() == []
+    assert "历史写作检查建议" not in downstream.initial_prompts[0]
+
+    disabled = RepairBrain()
+    result = ResearchApplication(request, settings=Settings(research_auto_memory=False),
+                                 llm=disabled, workspace_root=tmp_path).run()
+    assert result.draft_level == "accepted" and memory_store.list() == []
+
+
+def test_repair_memory_keeps_provenance_when_first_accepted_on_resume(tmp_path):
+    settings = Settings(research_auto_memory=True)
+    request = TaskRequest("写一份资料报告", flow="research", delivery_kind="report",
+                          texts=("资料一为可核查的记录。\n资料二提供相关说明。",))
+    job_id = "job_" + "a" * 32
+
+    def interrupt(stage, status, artifacts, message):
+        if stage == "review" and status == "revised":
+            raise RuntimeError("在修订稿落盘后中断")
+
+    application = ResearchApplication(request, settings=settings, llm=RepairBrain(),
+                                      workspace_root=tmp_path)
+    with pytest.raises(RuntimeError, match="在修订稿落盘后中断"):
+        application.run(job_id=job_id, stage_hook=interrupt)
+    memory_store = LongTermStore(tmp_path / "memory_store.json")
+    assert not memory_store.list()
+    resumed = resume_research_job(workspace_root=tmp_path, job_id=job_id,
+                                  settings=settings, llm=FlowBrain())
+    assert resumed.draft_level == "accepted"
+    assert len(memory_store.list(KIND_EPISODIC)) == 1
+
+
+def test_research_report_learns_preference_for_later_jobs(tmp_path):
+    class WritingBrain(FlowBrain):
+        def __init__(self):
+            super().__init__()
+            self.drafts = []
+
+        def _reply(self, purpose, user):
+            if purpose == "draft":
+                self.drafts.append(user)
+            return super()._reply(purpose, user)
+
+    settings = Settings(research_auto_memory=True)
+    inputs = {"flow": "research", "delivery_kind": "report",
+              "texts": ("资料一为可核查的记录。\n资料二提供相关说明。",)}
+    request = TaskRequest("整理一份报告。我的研究报告通常使用中文。", **inputs)
+    result = ResearchApplication(request, settings=settings, llm=WritingBrain(),
+                                 workspace_root=tmp_path).run()
+    assert result.draft_level == "accepted"
+    [memory] = LongTermStore(tmp_path / "memory_store.json").list()
+    assert memory.content == "用户偏好（研究报告）：使用中文"
+
+    brain = WritingBrain()
+    next_request = TaskRequest("这次用英文写一份报告。", **inputs)
+    ResearchApplication(next_request, settings=settings, llm=brain, workspace_root=tmp_path).run()
+    assert memory.content in brain.drafts[0] and "当前任务要求优先" in brain.drafts[0]
+    disabled = WritingBrain()
+    ResearchApplication(next_request, settings=Settings(research_auto_memory=False), llm=disabled,
+                        workspace_root=tmp_path).run()
+    assert memory.content not in disabled.drafts[0]
+    store = LongTermStore(tmp_path / "memory_store.json")
+    assert [record.id for record in store.list()] == [memory.id]
+    assert store.forget(memory.id)
+    resume_research_job(workspace_root=tmp_path, job_id=result.root_job_id,
+                        settings=settings, llm=WritingBrain())
+    assert store.list() == []
 
 
 def test_request_flow_validation():

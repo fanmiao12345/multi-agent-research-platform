@@ -20,7 +20,8 @@ from src.harness.structured import extract_json
 def run_draft_stage(llm, goal: str, sections, title: str,
                     material_pack: dict, *,
                     previous_report: str = "", issues_block: str = "",
-                    requirements_block: str = "") -> str:
+                    requirements_block: str = "", experience_notes: str = "",
+                    preference_notes: str = "") -> str:
     outline_block = format_outline_requirements(sections)
     if title:
         outline_block = f"报告标题：{title}\n\n" + outline_block
@@ -28,7 +29,9 @@ def run_draft_stage(llm, goal: str, sections, title: str,
                                     format_material_block(material_pack),
                                     previous_report=previous_report,
                                     revision_notes=issues_block,
-                                    requirements_block=requirements_block)
+                                    requirements_block=requirements_block,
+                                    experience_notes=experience_notes,
+                                    preference_notes=preference_notes)
     data = None
     raw = ""
     for attempt in (1, 2):

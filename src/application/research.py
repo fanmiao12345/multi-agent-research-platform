@@ -7,11 +7,13 @@ import uuid
 
 from config.settings import load_settings
 from src.application.imports import import_request_sources
+from src.application.pipeline.experience import recall_experience, remember_repair
 from src.application.pipeline.model import HardRequirements
 from src.application.pipeline.runner import run_research_pipeline
 from src.application.request import TaskRequest
 from src.harness.ingest.search import search_enabled
 from src.harness.ingest.url_policy import UrlPolicy
+from src.harness.memory.semantic import recall_writing_preferences, remember_task_preferences
 from src.harness.models import factory
 from src.harness.model_gateway import BudgetStop, JobLedger, job_scope, check_root_budget
 from src.harness.runtime.agent_runtime import AgentRuntime
@@ -202,6 +204,15 @@ def resume_research_job(*, workspace_root, job_id: str, llm=None,
                           forbidden_claims=tuple(snapshot.get("forbidden_claims") or ()),
                           key_facts=tuple(snapshot.get("key_facts") or ()))
     settings = settings or load_settings()
+    previous_job = {}
+    previous_job_path = job_dir / "job.json"
+    if settings.research_auto_memory and previous_job_path.exists():
+        try:
+            loaded = json.loads(previous_job_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                previous_job = loaded
+        except (ValueError, OSError):
+            previous_job = {"status": "unknown"}
     llm = llm if llm is not None else factory.build_adapter(
         request.profile, settings, mode=request.mode)
     jobs = root / "jobs"
@@ -227,7 +238,9 @@ def resume_research_job(*, workspace_root, job_id: str, llm=None,
                 should_stop=should_stop,
                 hard_requirements=_hard_requirements(request),
                 delivery_kind=request.delivery_kind,
-                repair_callback=None)
+                repair_callback=None,
+                experience_notes=recall_experience(root) if settings.research_auto_memory else "",
+                preference_notes=recall_writing_preferences(root) if settings.research_auto_memory else "")
         except BudgetStop:  # 防御：runner 内已收敛，这里兜底
             result = None
             raise
@@ -243,6 +256,10 @@ def resume_research_job(*, workspace_root, job_id: str, llm=None,
     if result is not None:
         payload["pipeline"] = result.as_dict()
     write_json(job_dir / "job.json", payload)
+    if settings.research_auto_memory and not previous_job.get("parent_job_id"):
+        remember_repair(root, job_dir, result)
+        if status == "completed" and previous_job.get("status") not in ("completed", "unknown"):
+            remember_task_preferences(root, request.task, job_id)
     # O-25 回补：续跑完成后同样刷新引用谱系（evidence.json 为权威，重算幂等）
     from src.application.orchestration.refs import write_citation_lineage
     write_citation_lineage(job_dir)
@@ -411,7 +428,11 @@ class ResearchApplication:
                         initial_draft=request.base_draft or None,
                         hard_requirements=_hard_requirements(request),
                         delivery_kind=request.delivery_kind,
-                        repair_callback=self._repair_callback(blocklist))
+                        repair_callback=self._repair_callback(blocklist),
+                        experience_notes=recall_experience(self.root)
+                        if self.settings.research_auto_memory else "",
+                        preference_notes=recall_writing_preferences(self.root)
+                        if self.settings.research_auto_memory else "")
                     outcome = chain_result
                     outcome.root_job_id = ledger.job_id
                     outcome.run_id = None
@@ -464,3 +485,8 @@ class ResearchApplication:
                 payload["parent_job_id"] = parent_job_id
                 payload["budget_root"] = parent_job_id
             write_json(ledger.directory / "job.json", payload)
+            if not parent_job_id and status == "completed" and error is None:
+                if self.settings.research_auto_memory:
+                    remember_repair(self.root, ledger.directory, chain_result)
+                if request.flow != "research" or self.settings.research_auto_memory:
+                    remember_task_preferences(self.root, request.task, ledger.job_id)

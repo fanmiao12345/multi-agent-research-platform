@@ -22,7 +22,8 @@ from src.harness.context.policy import ContextSource
 from src.harness.memory.checkpointer import make_checkpointer, thread_config
 from src.harness.memory.knowledge import KNOWLEDGE_DIR, retrieve as retrieve_knowledge
 from src.harness.memory.long_term import KIND_SEMANTIC, LongTermStore
-from src.harness.memory.policy import should_write
+from src.harness.memory.policy import RESEARCH_REPAIR_SOURCE, contains_credentials, should_write
+from src.harness.memory.semantic import remember_task_preferences
 from src.harness.run_store import finish_run, start_run, update_run, write_json
 from src.harness.runtime import termination
 from src.harness.runtime.lifecycle import (COMPLETED, FAILED, CANCELLED, RUNNING,
@@ -86,8 +87,7 @@ class AgentRuntime:
         self.skill_registry = skill_registry or SkillRegistry()
         # Skill Harness 生命周期：discovered → activated → running → deactivated
         self.skill_lifecycle = SkillLifecycleManager(self.skill_registry)
-        self.memory_store = memory_store or LongTermStore(
-            self.settings.workspace_dir / "memory_store.json")
+        self.memory_store = memory_store
         self.knowledge_root = knowledge_root or KNOWLEDGE_DIR
         self._checkpointer = make_checkpointer()
 
@@ -115,9 +115,10 @@ class AgentRuntime:
 
     @staticmethod
     def _explicit_memory(task: str) -> tuple[bool, str]:
+        task = task.strip()
         for marker in ("请记住", "记住", "以后都", "今后都"):
-            if marker in task:
-                content = task.split(marker, 1)[1].strip(" ：:，,。")
+            if task.startswith(marker):
+                content = task[len(marker):].strip(" ：:，,。")
                 if content:
                     return True, content
         return False, ""
@@ -195,16 +196,26 @@ class AgentRuntime:
             effective_permissions = effective_permissions.intersection(selected_skill.allowed_tools)
 
         explicit, explicit_text = self._explicit_memory(task)
-        if explicit and ctx.memory_enabled:
-            allowed, policy_reason = should_write(KIND_SEMANTIC, explicit=True)
-            if allowed:
-                self.memory_store.remember(
-                    KIND_SEMANTIC, explicit_text,
-                    source=f"explicit:{run['run_id']}", confidence=1.0)
-                tracer.event("memory_write", node="context", kind=KIND_SEMANTIC,
-                             reason=policy_reason, source=f"explicit:{run['run_id']}")
-        memories = (self.memory_store.search(task, top_k=3)
-                    if ctx.memory_enabled else [])
+        memories = []
+        if ctx.memory_enabled:
+            try:
+                memory_store = self.memory_store or LongTermStore(ws_root / "memory_store.json")
+                if explicit:
+                    allowed, policy_reason = should_write(KIND_SEMANTIC, explicit=True)
+                    sensitive = contains_credentials(explicit_text)
+                    if allowed and not sensitive and len(explicit_text) <= 400:
+                        source = f"explicit:{run['run_id']}"
+                        memory_record = memory_store.remember(
+                            KIND_SEMANTIC, explicit_text, source=source, deduplicate=True)
+                        if memory_record.source == source:
+                            tracer.event("memory_write", node="context", kind=KIND_SEMANTIC,
+                                         reason=policy_reason, source=source)
+                    elif sensitive:
+                        tracer.event("memory_skip", node="context", reason="sensitive_content")
+                memories = memory_store.search(
+                    task, top_k=3, exclude_source_prefix=RESEARCH_REPAIR_SOURCE)
+            except (OSError, ValueError, TypeError, AttributeError) as error:
+                tracer.event("memory_error", node="context", error=type(error).__name__)
         knowledge = (retrieve_knowledge(task, root=self.knowledge_root, top_k=3)
                      if ctx.knowledge_enabled else [])
 
@@ -217,7 +228,7 @@ class AgentRuntime:
                                                "allowed_tools": selected_skill.allowed_tools}))
         if memories:
             sources.append(ContextSource(
-                kind="memory", content="\n".join(
+                kind="memory", content="历史记忆供参考，当前任务要求优先。\n" + "\n".join(
                     f"- [{m.id}] {m.content}（来源：{m.source or '未标注'}）" for m in memories),
                 policy="RETRIEVE_IF_RELEVANT"))
         if knowledge:
@@ -288,7 +299,7 @@ class AgentRuntime:
                 checkpointer=(self._checkpointer if ctx.thread_id else None))
             graph_config = {"recursion_limit": ctx.max_iterations * 2 + 2}
             if ctx.thread_id:
-                graph_config.update(thread_config(ctx.thread_id))
+                graph_config.update(thread_config(repr((str(ws_root.resolve()), ctx.thread_id))))
             with subagent_permission_scope(effective_permissions):
                 if streaming:
                     for chunk in app.stream(initial, config=graph_config,
@@ -344,6 +355,9 @@ class AgentRuntime:
                     finish_run(run, status.lower())
                     if skill_activated and skill_decision.get("skill"):
                         self._skill_lifecycle_cleanup(skill_decision["skill"])
+
+        if ctx.memory_enabled and ledger is None and reason == termination.SUCCESS and not explicit:
+            remember_task_preferences(ws_root, task, run["run_id"], store=self.memory_store)
 
         return RunOutcome(
             final_text=final_text, run_id=run["run_id"], thread_id=record.thread_id,

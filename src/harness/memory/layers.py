@@ -74,8 +74,8 @@ def _hybrid_rerank(query: str, hits: list[dict], resolve, top_k: int,
                    now=None) -> list[MemoryRecord]:
     """混合重排：最终分 = (向量余弦 + BM25 归一分×权重) × 遗忘曲线可检索度。
 
-    hits 是向量索引的粗召回（top_k×5 过召回，重排后取 top_k）；resolve(id)
-    把 id 解析成记忆记录（层内缓存优先，回落存储）。BM25 在候选集内打分，
+    hits 是向量索引的粗召回（重排后取 top_k）；resolve(id)
+    把 id 解析成当前 JSON 快照里属于该层的有效记录。BM25 在候选集内打分，
     IDF 自动压低"任务/预算"这类高频域词的权重。
     """
     candidates: list[tuple[float, MemoryRecord]] = []
@@ -144,43 +144,50 @@ class WorkingMemory:
         return len(self._items)
 
 
+def _sync_index(store, index, kind, indexed):
+    records = {record.id: record for record in store.list(kind)}
+    for record_id in indexed.keys() - records.keys():
+        index.remove(record_id)
+    for record_id, record in records.items():
+        if indexed.get(record_id) != record.content:
+            index.add(record_id, record.content, metadata={"kind": kind})
+    indexed.clear()
+    indexed.update((record_id, record.content) for record_id, record in records.items())
+    return records
+
+
 class SemanticLayer:
-    """L2 语义记忆 + 向量索引：写入即嵌入，查询按 相似度×可检索度 排序。"""
+    """L2 语义记忆 + 向量索引：写入即嵌入，查询按 相似度×可检索度 排序。
+
+    向量由 JSON 快照重建，查询时同步新增、编辑和删除。
+    """
 
     def __init__(self, store: LongTermStore, index: VectorIndex,
                  *, decay_proof: bool = True):
         self.store = store
         self.index = index
         self.decay_proof = decay_proof   # True = 不因衰减删除，只降权
-        self._records: dict[str, MemoryRecord] = {}
+        self._indexed: dict[str, str] = {}
+        _sync_index(store, index, KIND_SEMANTIC, self._indexed)
 
     def remember(self, content: str, *, source: str = "",
                  confidence: float = 1.0) -> MemoryRecord:
         rec = self.store.remember(KIND_SEMANTIC, content, source=source,
                                   confidence=confidence)
         self.index.add(rec.id, content, metadata={"kind": KIND_SEMANTIC})
-        self._records[rec.id] = rec
+        self._indexed[rec.id] = rec.content
         return rec
 
     def search(self, query: str, top_k: int = 3, *,
                now: datetime.datetime | None = None) -> list[MemoryRecord]:
-        hits = self.index.search(query, top_k=top_k * 5)
-
-        def resolve(record_id: str) -> MemoryRecord | None:
-            rec = self._records.get(record_id) or self.store.get(record_id)
-            if rec is not None:
-                self._records[record_id] = rec
-            return rec
-
-        out = _hybrid_rerank(query, hits, resolve, top_k, now)
-        for rec in out:
-            rec.reinforce()
-        self.store._flush()
-        return out
+        """从当前快照混合检索并强化命中记录。"""
+        records = _sync_index(self.store, self.index, KIND_SEMANTIC, self._indexed)
+        hits = self.index.search(query, top_k=self.index.count()) if records else []
+        return self.store.reinforce(_hybrid_rerank(query, hits, records.get, top_k, now))
 
     def forget(self, record_id: str) -> bool:
         self.index.remove(record_id)
-        self._records.pop(record_id, None)
+        self._indexed.pop(record_id, None)
         return self.store.forget(record_id)
 
 
@@ -190,41 +197,32 @@ class EpisodicLayer:
     def __init__(self, store: LongTermStore, index: VectorIndex):
         self.store = store
         self.index = index
-        self._records: dict[str, MemoryRecord] = {}
+        self._indexed: dict[str, str] = {}
+        _sync_index(store, index, KIND_EPISODIC, self._indexed)
 
     def remember(self, content: str, *, source: str = "",
                  confidence: float = 1.0) -> MemoryRecord:
         rec = self.store.remember(KIND_EPISODIC, content, source=source,
                                   confidence=confidence)
         self.index.add(rec.id, content, metadata={"kind": KIND_EPISODIC})
-        self._records[rec.id] = rec
+        self._indexed[rec.id] = rec.content
         return rec
 
     def search(self, query: str, top_k: int = 3, *,
                now: datetime.datetime | None = None) -> list[MemoryRecord]:
-        hits = self.index.search(query, top_k=top_k * 5)
-
-        def resolve(record_id: str) -> MemoryRecord | None:
-            rec = self._records.get(record_id) or self.store.get(record_id)
-            if rec is not None:
-                self._records[record_id] = rec
-            return rec
-
-        out = _hybrid_rerank(query, hits, resolve, top_k, now)
-        for rec in out:
-            rec.reinforce()
-        self.store._flush()
-        return out
+        """混合检索 + 命中强化（同语义层，副作用：reinforce 后落盘）。"""
+        records = _sync_index(self.store, self.index, KIND_EPISODIC, self._indexed)
+        hits = self.index.search(query, top_k=self.index.count()) if records else []
+        return self.store.reinforce(_hybrid_rerank(query, hits, records.get, top_k, now))
 
     def decay(self, *, threshold: float = 0.05,
               now: datetime.datetime | None = None) -> list[str]:
         """遗忘清理：可检索度低于阈值的经验物理删除，返回被遗忘的 id。"""
         forgotten: list[str] = []
-        for rec in list(self.store.list(kind=KIND_EPISODIC, include_expired=True)):
-            if retrievability(rec, now) < threshold:
+        for rec in self.store.list(kind=KIND_EPISODIC, include_expired=True):
+            if retrievability(rec, now) < threshold and self.store.forget(rec.id):
                 self.index.remove(rec.id)
-                self.store.forget(rec.id)
-                self._records.pop(rec.id, None)
+                self._indexed.pop(rec.id, None)
                 forgotten.append(rec.id)
         return forgotten
 
