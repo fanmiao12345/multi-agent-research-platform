@@ -150,7 +150,7 @@ def render_tech_report(metrics: dict, tests_evidence: str | None = None) -> str:
               "- 设计原则遵守：D-003 Mock First（全部评测离线可复现）；D-004 Runtime 与 Policy 分离；"
               "D-006 本地 Trace 优先",
               "",
-              "> 注：本报告汇总离线 Mock 评测基线；真实模型端的质量/成本读数见 eval/reports/ 各真实批次报告（q2_real_batch、q2_web_baseline、q3_*、q4_trial）与 docs/EXECUTION_STATUS.md。"]
+              "> 注：本报告汇总离线 Mock 评测基线；真实模型质量与成本参考 [Q2 评测汇总](../eval/reports/q2_summary.md) 和 `eval/reports/` 中保留的批次报告。"]
     return "\n".join(lines) + "\n"
 
 

@@ -4,9 +4,7 @@
 
 ## 项目简介
 
-项目学习与面试复习见 [项目知识手册](docs/PROJECT_KNOWLEDGE_HANDBOOK.md)（2026-10-10，v3）：25 章，覆盖架构、实现、10 组实验指标与 71 个数据追问、30 个技术扩展回答、32 个基础主题和连续问答。指标明确分子分母、实验配置与统计局限。
-
-可编辑、打印的 [Word 版项目知识手册](output/documents/多Agent研究平台项目知识手册_v3.docx) 已同步完整内容，含可点击目录、分级标题与页码（本机 Word 渲染 73 页）。
+了解项目设计和评测结果，可查看 [架构说明](docs/architecture.md) 和 [技术报告](docs/TECH_REPORT.md)。
 
 给一个目标，系统自行判断所需资料与工具、选择单智能体或多智能体协作方式、安排执行、检查并交付成果。支持 single / fixed / manager_worker / fanout / dynamic_team / debate 六种协作方式与有界嵌套派工，配套统一上下文、技能、记忆、预算护栏、崩溃恢复和研究工作台。
 
@@ -252,7 +250,6 @@ Web 表单同一位置可填写这三个字段（每行一条）。
 ## 文档地图
 
 
-- `docs/TRIAL_LOG_TEMPLATE.md`：**7 天个人试用日志模板**（S6-10，待真实执行）。
 - `docs/RESEARCH_WRITING_ACCEPTANCE.md`：**业务验收基线**——20个业务案例、10个故障案例、评分和模式边界；业务尚未执行。
 - `docs/architecture.md`：分层架构 + 一次运行的数据流 + 设计决策
 - `docs/TECH_REPORT.md`：技术报告（里程碑验收映射 + 质量证据，测试计数每次生成时自动实测刷新）
