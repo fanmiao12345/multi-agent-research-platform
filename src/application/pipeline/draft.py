@@ -6,6 +6,9 @@ application/pipeline/draft.py —— 初稿/修订写作（S3-06/02/10）
 - 引用必须使用提纲/素材中的 [E-编号]；章节标题与提纲一致（审校程序层复验）；
 - 任务硬约束（必需章节/禁语/关键事实）随提示注入，正文由程序层复验（S6-05 对齐）；
 - 修订通过 ArtifactStore 版本化保存：report.v1 →（问题）→ report.v2…，旧稿不覆盖。
+
+写作阶段只返回正文文本；校验、审校和版本保存由 runner 负责。输出必须包含
+report_markdown，空正文/过短输出会抛 StageError，最多重试一次结构化解析。
 """
 from __future__ import annotations
 
@@ -22,6 +25,11 @@ def run_draft_stage(llm, goal: str, sections, title: str,
                     previous_report: str = "", issues_block: str = "",
                     requirements_block: str = "", experience_notes: str = "",
                     preference_notes: str = "") -> str:
+    """生成初稿或基于上一稿/问题清单修订，返回 Markdown 正文。
+
+    ``previous_report`` 非空时进入修订提示；``requirements_block`` 只描述
+    任务硬约束。函数会调用模型并做 JSON/字段/最短正文校验，不写产物文件。
+    """
     outline_block = format_outline_requirements(sections)
     if title:
         outline_block = f"报告标题：{title}\n\n" + outline_block
@@ -45,13 +53,14 @@ def run_draft_stage(llm, goal: str, sections, title: str,
         raw = reply.content or ""
         data = extract_json(raw)
         if data and isinstance(data.get("report_markdown"), str) \
-                and data["report_markdown"].strip():
+                and 50 <= len(data["report_markdown"].strip()) <= 5000:
             break
     if not data or not isinstance(data.get("report_markdown"), str) \
             or not data["report_markdown"].strip():
-        raise StageError("draft", "初稿输出缺少 report_markdown 字段或为空"
-                         + (f"；原始回复片段：{raw[:200]}" if raw else ""))
+        raise StageError("draft", "初稿输出缺少 report_markdown 字段或为空")
     report = data["report_markdown"].strip()
     if len(report) < 50:
         raise StageError("draft", "初稿过短，疑似未按提纲写作")
+    if len(report) > 5000:
+        raise StageError("draft", "初稿超过 5000 字符，请缩小报告范围")
     return report

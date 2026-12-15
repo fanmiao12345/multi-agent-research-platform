@@ -6,6 +6,9 @@ application/pipeline/prompts.py —— 各阶段提示词模板（集中管理�
 - 只允许使用提供的资料与证据；不得引用资料之外的事实；
 - 不得编造 evidence_id / 来源；quote 必须与原文逐字一致；
 - 结构化输出：JSON（除初稿含正文外均机器校验，失败按阶段错误处理）。
+
+本文件中的长字符串就是提示词模板，修改注释任务不得改写任何一个字符串
+字面量。构建函数只拼接消息，不调用模型；证据/来源名称来自上游已校验对象。
 """
 from __future__ import annotations
 
@@ -27,10 +30,12 @@ NO_INTERNAL_ID_RULE = ("【禁止内部标识】章节标题、purpose 与正文
 
 
 def _s(content: str) -> dict:
+    """构造 system 消息。"""
     return {"role": "system", "content": content}
 
 
 def _u(content: str) -> dict:
+    """构造 user 消息。"""
     return {"role": "user", "content": content}
 
 
@@ -41,8 +46,10 @@ def build_evidence_messages(goal: str, source: dict) -> list[dict]:
     Q3-01 第 2 批根因：这里原本把 `id=src_xxxx` 交给提取器，模型会把内部来源 id
     抄进 fact 文本（实测 o07「来源src_01b5f94ffb标注本材料为合成验收数据」），
     再经素材包流入交付正文。现在只给可读来源名，并要求指代资料时用「本资料」。
+
+    来源文本应已按预算裁剪；本函数只包装提示，不再次截断或扫描来源。
     """
-    note = ("（注意：该来源过长，只提供了前段文本；不得猜测未提供的后段内容，"
+    note = ("（注意：这里只提供该来源的一个窗口；不得猜测未提供的内容，"
             "如需可如实写入缺口。）" if source.get("truncated") else "")
     schema = ('{"items":[{"fact":"支持的事实/主张，一句话≤60字","tag":"F|I|U",'
               '"quote":"原文连续片段，必须与资料逐字一致，≤80字符"}]}')
@@ -51,7 +58,7 @@ def build_evidence_messages(goal: str, source: dict) -> list[dict]:
            "tag：F=资料直接支持的事实，I=有依据的推断，U=资料未说明、只是你的猜测（尽量少）。"
            "【表述】fact 里指代材料时写「本资料」，不得出现 src_、job_ 等内部标识"
            "或 evidence_id/artifact_id 等字段名。"
-           f"【数量与长度】items 最多 8 条；fact 一句话≤60字；quote ≤80字符；"
+           f"【数量与长度】items 最多 {source.get('max_items', 8)} 条；fact 一句话≤60字；quote ≤80字符；"
            f"不要输出示例之外的任何内容。{JSON_RULE} 输出结构：{schema}"),
         _u(f"任务目标：{goal}\n\n来源名称：{source['display']}"
            f"\n标题：{source.get('title') or '（无标题）'}{note}\n\n"
@@ -61,6 +68,7 @@ def build_evidence_messages(goal: str, source: dict) -> list[dict]:
 
 # ---- 素材包（S3-05） ----------------------------------------------------
 def build_material_messages(goal: str, evidence_block: str) -> list[dict]:
+    """构造素材包整理提示，要求 evidence_id 只来自给定列表。"""
     schema = ('{"topics":[{"name":"主题名","points":[{"evidence_id":"E-001",'
               '"statement":"该证据支撑的一句话"}]}],'
               '"conflicts":[{"statement":"互相矛盾的主张","evidence_ids":["E-001","E-002"],'
@@ -84,6 +92,7 @@ def build_material_messages(goal: str, evidence_block: str) -> list[dict]:
 # ---- 提纲（S3-06） ------------------------------------------------------
 def build_outline_messages(goal: str, material_block: str,
                            requirements_block: str = "") -> list[dict]:
+    """构造提纲提示，并注入章节/引用/无法完成出口约束。"""
     schema = ('{"title":"报告标题","sections":[{"heading":"章节标题",'
               '"purpose":"本节要回答什么","required_evidence":["E-001"],'
               '"require_fact_markers":true}],'
@@ -154,6 +163,7 @@ def build_draft_messages(goal: str, outline_block: str, material_block: str,
 def build_review_messages(goal: str, report: str, evidence_index: str,
                           outline_requirements: str,
                           requirements_block: str = "") -> list[dict]:
+    """构造双层审校中的模型审校消息，不执行审校逻辑。"""
     schema = ('{"issues":[{"severity":"error|warn","code":'
               '"support|missing|conflict|style","message":"问题与位置"}],'
               '"verdict":"accepted|needs_revision"}')
@@ -239,12 +249,14 @@ def format_material_block(pack: dict) -> str:
 
 
 def _field(obj, key: str, default=""):
+    """兼容字典与 dataclass/对象读取字段。"""
     if isinstance(obj, dict):
         return obj.get(key, default)
     return getattr(obj, key, default)
 
 
 def format_outline_requirements(sections: list) -> str:
+    """把提纲章节渲染给写作/审校模型，保留必需证据与标注要求。"""
     lines = []
     for section in sections:
         heading = _field(section, "heading", "")

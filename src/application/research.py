@@ -1,4 +1,12 @@
-"""统一应用入口。B2接Runtime；B3/B4资料导入；B5研究写作链；S4续跑入口；S5Web接线参数。"""
+"""统一应用入口：B2 Runtime、B3/B4 资料导入、B5 研究写作链、S4 续跑、S5 Web 参数。
+
+``ResearchApplication`` 是 CLI/Web/评测共同进入的边界：它先建立根账本和任务
+目录，再按 flow 选择通用 Agent 或固定研究链。所有入口共享显式预算、来源
+导入、恢复审计和 job.json 终态；真实模型配置失败不会静默回退 Mock。
+
+续跑/改稿保留原任务谱系，但派生请求和原稿使用新 job/版本；报告正文只在
+链内 accepted 且硬检查通过时才作为正式交付。
+"""
 from pathlib import Path
 import dataclasses
 import json
@@ -31,7 +39,10 @@ _JOB_ID_RE = re.compile(r"^job_[0-9a-f]{32}$")
 
 
 def _hard_requirements(request) -> HardRequirements:
-    """任务硬约束（S6-05 对齐）：请求中的必需章节/禁语/关键事实交给链内程序层复验。"""
+    """任务硬约束（S6-05 对齐）：请求中的必需章节/禁语/关键事实交给链内程序层复验。
+
+    只做字段搬运，不在这里判断通过；空集合表示无额外硬约束。
+    """
     return HardRequirements(required_sections=request.required_sections,
                             forbidden_claims=request.forbidden_claims,
                             key_facts=request.key_facts)
@@ -44,6 +55,9 @@ def follow_up_revision(*, workspace_root, job_id: str, instruction: str,
     - 原稿 = 原任务最新 report 产物全文（旧版本永不覆盖）；
     - 资料 = 原任务来源全文（复制进新任务，独立可回溯）；
     - 新任务 job.json 记录 revises_job 谱系；退出码/分级语义与 research 一致。
+
+    读取原任务失败、没有可用来源或没有 report/analysis 原稿时抛
+    ``SourceImportError``。函数会创建新任务并调用模型，不覆盖旧报告。
     """
     if not instruction or not instruction.strip():
         raise ValueError("改稿指令不能为空")
@@ -92,7 +106,11 @@ def follow_up_revision(*, workspace_root, job_id: str, instruction: str,
 def revise_with_source_update(*, workspace_root, job_id: str, source_id: str,
                                reason: str, instruction: str,
                                llm=None, settings=None) -> object:
-    """D7-04：撤回/更新来源后，以剩余已提交来源和最新原稿创建新版本。"""
+    """D7-04：撤回/更新来源后，以剩余已提交来源和最新原稿创建新版本。
+
+    撤回先写入原任务来源索引，随后基于仍可用正文创建新改稿任务；新目录记录
+    source_update 谱系。没有剩余来源或原稿时拒绝继续，绝不复用撤回内容。
+    """
     if not instruction or not instruction.strip():
         raise ValueError("来源更新后的改稿指令不能为空")
     root = Path(workspace_root)
@@ -171,6 +189,9 @@ def resume_research_job(*, workspace_root, job_id: str, llm=None,
     账本续接：新开续跑账本并把原账本调用条目载入（次数/输出Token/费用延续原上限），
     恢复后的模型调用仍全部记账；未知用量条目会如实阻止新调用。
     返回与 ResearchApplication.run 相同形状的结果对象（root_job_id=原任务）。
+
+    运行前会写 resume_notes.json，原 request.json 损坏则拒绝猜测；续跑复用
+    原 job 目录和阶段检查点，最终覆盖 job.json 的终态但保留来源/产物版本。
     """
     root = Path(workspace_root)
     job_dir = root / "jobs" / job_id
@@ -229,6 +250,7 @@ def resume_research_job(*, workspace_root, job_id: str, llm=None,
         except Exception:
             raise SourceImportError("原账本无法解析：续跑前请人工核对已发生调用") from None
     result = None
+    # ---- 段落意图：载入旧账本并按检查点续跑 ----
     with job_scope(ledger):
         try:
             result = run_research_pipeline(
@@ -270,8 +292,21 @@ def resume_research_job(*, workspace_root, job_id: str, llm=None,
 
 
 class ResearchApplication:
+    """一次统一任务请求的应用服务。
+
+    实例绑定请求、模型适配器、工作区、工具执行器、URL 策略和可选 MCP 会话。
+    初始化可能连接 MCP 子进程；``run`` 结束会在 finally 关闭这些会话。
+    实例不应在完成一次运行后复用，因为 MCP 会话和请求状态已经收尾。
+    """
+
     def __init__(self, request: TaskRequest, *, settings=None, workspace_root=None,
                  llm=None, tool_executor=None, url_policy: UrlPolicy | None = None):
+        """完成模型/路径/工具边界装配，并接入已配置 MCP。
+
+        未注入 llm 时由 factory 根据 mode 构造；实际 run_mode 不一致立即拒绝。
+        默认 URL 策略由抓取器执行，这里保留显式策略注入供受信测试场景使用。
+        MCP 配置错误显式抛出，不在后台悄悄忽略。
+        """
         self.request = request
         # factory统一做配置检查；不会因缺Key选择Mock。
         self.llm = llm if llm is not None else factory.build_adapter(request.profile, settings, mode=request.mode)
@@ -301,6 +336,7 @@ class ResearchApplication:
             return None
 
         def repair(gaps):
+            """针对有界缺口补搜少量正文，返回可用于重试的文本列表。"""
             from src.application.web_research import auto_search_candidates
             from src.harness.ingest.fetcher import fetch_url
             from src.harness.ingest.html_extract import extract_document
@@ -336,7 +372,17 @@ class ResearchApplication:
 
     def run(self, *, on_event=None, approval_handler=None, job_id: str | None = None,
             parent_job_id: str | None = None,
-            on_progress=None, stage_hook=None, should_stop=None):
+            on_progress=None, stage_hook=None, should_stop=None,
+            source_library: SourceStore | None = None, child_results: list[dict] | None = None):
+        """执行统一请求并持久化根任务终态。
+
+        ``job_id`` 可复用调度器预留目录，但目录里一旦出现链执行产物就拒绝，
+        防止把两个任务混写。研究流程先可选联网搜索、导入来源、运行固定链；
+        通用流程构建 RuntimeContext 后运行统一 AgentRuntime。
+
+        返回应用结果对象；异常会记录类型并重新抛出，finally 始终写 job.json、
+        关闭 MCP 会话并结束账本。实际模型、网络抓取和文件写入均可能发生。
+        """
         request = self.request
         jobs = self.root / "jobs"
         jobs.mkdir(parents=True, exist_ok=True)
@@ -367,12 +413,14 @@ class ResearchApplication:
         blocklist = None    # O-14 B 方案：任务内域名名单（静态配置+动态 403 实录）
         try:
             with job_scope(ledger):
+                # ---- 段落意图：可选自动联网搜索 ----
                 # D3-03 自动联网研究：只给主题且允许联网、且已配置搜索提供方时，
                 # 先拆查询→真实搜索→候选 URL 并入导入清单（正文读取/去重/分类
                 # 沿用既有来源管线；搜索调用经 record_search 入根账本）。
                 if (request.flow == "research" and request.allow_network
                         and search_enabled(self.settings.search_provider)):
                     from src.application.web_research import auto_search_candidates
+                    from src.harness.ingest.search import RealSearchInMockMode, SearchNotConfigured
                     from src.harness.ingest.site_policy import build_domain_blocklist
                     blocklist = build_domain_blocklist(self.settings)
                     try:
@@ -395,13 +443,23 @@ class ResearchApplication:
                             "provider": self.settings.search_provider,
                             "added_urls": found_urls, "candidates": found,
                             "records": records}
-                    except Exception as e:  # noqa: BLE001 —— 搜索失败显式呈现，继续用给定资料
+                    except RealSearchInMockMode:
+                        web_search_info = {"status": "failed", "error": "模拟模式不发起真实网络搜索"}
+                    except SearchNotConfigured:
+                        web_search_info = {"status": "failed", "error": "联网搜索服务未配置"}
+                    except Exception:
                         web_search_info = {"status": "failed",
-                                           "error": f"{type(e).__name__}: {e}"[:200]}
+                                           "error": "搜索准备失败"}
                 # B3/B4：资料（文本/文件/用户URL）先导入并登记；失败来源明确分类；
                 # 一个可用来源都没有时任务不启动，不会带着"空资料"假成功。
                 store = None
-                if request.texts or request.files or request.urls:
+                if source_library is not None:
+                    store = SourceStore(ledger.directory)
+                    store.attach_source_library(source_library, source_job_id=parent_job_id or ledger.job_id)
+                    summary = store.summary()
+                    import_summary = {key: summary[key] for key in ("total", "usable", "statuses")}
+                elif request.texts or request.files or request.urls:
+                    # ---- 段落意图：资料导入与来源失败分类 ----
                     store = import_request_sources(ledger.directory, request,
                                                    url_policy=self.url_policy)
                     summary = store.summary()
@@ -417,6 +475,11 @@ class ResearchApplication:
                                     src.get("http_status")
                                     or src.get("status_message") or "403")
                 if request.flow == "research":
+                    inherited = []
+                    if child_results and store is not None:
+                        from src.application.orchestration.refs import inherit_child_evidence
+                        inherited = inherit_child_evidence(store, child_results)
+                    # ---- 段落意图：固定研究链或改稿链 ----
                     # B5/S5-04：研究写作链（固定阶段，产物全落 job 目录；预算停止由
                     # runner 收敛为"待完善草稿"语义；base_draft 提供改稿模式）。
                     chain_result = run_research_pipeline(
@@ -429,6 +492,7 @@ class ResearchApplication:
                         hard_requirements=_hard_requirements(request),
                         delivery_kind=request.delivery_kind,
                         repair_callback=self._repair_callback(blocklist),
+                        inherited_evidence=inherited,
                         experience_notes=recall_experience(self.root)
                         if self.settings.research_auto_memory else "",
                         preference_notes=recall_writing_preferences(self.root)
@@ -442,6 +506,7 @@ class ResearchApplication:
                     from src.application.orchestration.refs import write_citation_lineage
                     write_citation_lineage(ledger.directory)
                 else:
+                    # ---- 段落意图：通用 Agent Runtime ----
                     context = RuntimeContext.from_settings(self.settings,
                         max_iterations=request.max_iterations, workspace_path=self.root,
                         permissions=frozenset(t.name for t in self.executor.registry.list()),
@@ -462,6 +527,7 @@ class ResearchApplication:
             error = type(e).__name__
             raise
         finally:
+            # ---- 段落意图：统一终态、MCP 清理与 job.json ----
             ledger.finish(status)
             for session in getattr(self, "mcp_sessions", []):
                 session.close()     # D2-04：MCP 子进程生命周期收尾

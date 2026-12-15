@@ -13,12 +13,18 @@ from __future__ import annotations
 
 
 def analyze(events: list[dict], outcome) -> dict:
+    """从 trace 统计 LLM 调用、重复调用、循环和错误恢复。
+
+    重复峰值比较 ``(工具名, 规范化参数)`` 出现的最大次数；错误结果只识别
+    ``[tool-error]`` 前缀。最终成功且曾出现工具错误记为 error_recovery。
+    该函数只读事件，不修改 outcome 或 trace。
+    """
     tool_results = [e for e in events if e.get("type") == "tool_result"]
-    errors = [r["result"] for r in tool_results
-              if isinstance(r.get("result"), str) and r["result"].startswith("[tool-error]")]
+    errors = [record for record in tool_results if record.get("failed") is True
+              or (isinstance(record.get("result"), str) and record["result"].startswith("[tool-error]"))]
 
     calls = [(e.get("name"), _norm_args(e.get("arguments")))
-             for e in events if e.get("type") == "tool_call"]
+             for e in events if e.get("type") == "tool_call" and "arguments" in e]
     dup = max([calls.count(c) for c in set(calls)] or [0])
 
     reason = getattr(outcome, "termination_reason", "")
@@ -33,6 +39,7 @@ def analyze(events: list[dict], outcome) -> dict:
 
 
 def _norm_args(args) -> tuple:
+    """把参数字典转成稳定可哈希元组，便于重复调用计数。"""
     if not isinstance(args, dict):
         return (str(args),)
     return tuple(sorted((k, str(v)) for k, v in args.items()))

@@ -1,4 +1,12 @@
-"""统一任务入口的命令行客户端。默认Mock；不在命令行接收密钥。"""
+"""统一任务入口的命令行客户端。默认 Mock；不在命令行接收密钥。
+
+CLI 是应用层的一层薄适配器：参数被转换成 ``TaskRequest``，研究任务随后
+交给 ``ResearchApplication`` 或自适应编排执行器。命令输出保持为单个 JSON
+载荷，便于脚本消费；调度计划等辅助信息写到 stderr。
+
+安全边界包括不把 API Key 作为参数暴露在进程列表或 shell 历史中。真实模型
+配置由配置文件或环境提供，最终失败会以结构化错误返回，不静默降级到 Mock。
+"""
 import argparse
 import json
 import sys
@@ -10,8 +18,21 @@ from src.harness.models.factory import ModelConfigError
 
 
 def _print_result(result, *, workspace=None) -> int:
+    """把应用结果渲染成稳定的终端 JSON，并计算进程退出码。
+
+    ``result`` 可为通用 Agent 或研究链返回对象；二者共享
+    ``root_job_id``、``termination_reason`` 和 ``final_text``，研究链还可能
+    提供 ``draft_level``。来源统计从任务目录的 ``sources.json`` 读取，文件
+    缺失或损坏时只省略统计，不能影响主结果输出。
+
+    返回 0 仅表示 ``termination_reason == "success"``；业务上未完成、预算
+    终止或失败均返回 1。该函数只读运行产物并打印 JSON，不修改任务状态。
+    """
     from pathlib import Path
     from config.settings import load_settings
+
+    # 先构造与具体流程无关的公共字段，研究链字段按存在性追加，防止 CLI
+    # 对通用 Agent 结果做不成立的属性假设。
     payload = {"root_job_id": result.root_job_id, "run_id": getattr(result, "run_id", None),
                "termination_reason": result.termination_reason,
                "final_text": result.final_text}
@@ -21,6 +42,8 @@ def _print_result(result, *, workspace=None) -> int:
     root = Path(workspace) if workspace else load_settings().workspace_dir
     index_path = root / "jobs" / (result.root_job_id or "") / "sources.json"
     if index_path.exists():
+        # 来源索引属于可选展示信息；损坏时宁可隐藏统计，也不能把已经成功的
+        # 研究结果误报成命令失败。
         try:
             records = json.loads(index_path.read_text(encoding="utf-8")).get("sources", [])
         except Exception:
@@ -36,9 +59,18 @@ def _print_result(result, *, workspace=None) -> int:
 
 
 def _run_orchestrated(request, *, workspace, plan_only) -> int:
-    """D1-01/02/S8 入口：调度前预留根任务 → 调度选型 → 按方案派工 → 过程记录落盘。
+    """执行自适应多智能体研究入口（D1-01/02、S8）。
+
+    流程固定为：预留根任务 → 调度智能体选型 → 按方案执行 → 返回过程记录。
+    根任务必须先于调度创建，这样选型调用、子任务和执行结果都能归到同一
+    账本，失败后也仍有可追溯的根记录。
 
     request 是统一任务请求（含文件/模型/预算/硬要求等全部字段），原样传给执行器。
+    ``plan_only`` 为真时停在方案输出，不产生研究正文。
+
+    副作用包括创建根任务目录、写账本/过程记录和调用模型；这些动作都在
+    当前命令的显式研究请求范围内。调度或执行异常继续由 ``main`` 统一转成
+    非零退出码。
     """
     import time
     import uuid
@@ -51,6 +83,16 @@ def _run_orchestrated(request, *, workspace, plan_only) -> int:
     from src.harness.run_store import write_json
 
     settings = load_settings()
+    caps = caps_of(request)
+    if plan_only:
+        from src.harness.planning.understanding import understand_task
+
+        understanding = understand_task(request, network_available=bool(settings.search_provider))
+        plan, meta = OrchestrationScheduler().plan_request(
+            request, budget_caps=caps, understanding=understanding)
+        print(json.dumps({"orchestration_plan": plan.as_dict(), "plan_meta": meta},
+                         ensure_ascii=False, indent=2), file=sys.stderr)
+        return 0
     llm = None
     if request.mode == "real":
         from src.harness.models import factory
@@ -63,23 +105,15 @@ def _run_orchestrated(request, *, workspace, plan_only) -> int:
                {"schema_version": 2, "root_job_id": root_job_id,
                 "topic": request.task, "status": "reserved",
                 "created_at": time.strftime("%Y-%m-%dT%H:%M:%S")})
-    caps = caps_of(request)
-    source_count = len(request.texts) + len(request.files) + len(request.urls)
-    summary = (f"来源 {source_count} 项" + ("（含用户指定链接）" if request.urls else "")
-               if source_count else "未提供资料（搜索未接入，缺资料时明确说明）")
-    allowed = (("fixed", "fanout") if request.orchestration == "auto"
-               else (request.orchestration,))
     # D2-01：调度调用统一经根网关记账（purpose=orchestration_plan, role=scheduler）
     from src.harness.model_gateway import JobLedger, job_scope
     ledger = JobLedger(root_dir, request)
     scheduler = OrchestrationScheduler(llm)
     started = time.time()
+    # job_scope 把选型阶段的所有模型调用绑定到根账本；离开作用域后再
+    # 结束账本，避免子任务预留和调度费用落进不同任务。
     with job_scope(ledger):
-        plan, meta = scheduler.plan(request.task, material_summary=summary,
-                                    constraints=(f"模式限制 {list(allowed)}；"
-                                                 f"预算上限 {caps.as_dict()}"),
-                                    required_sections=request.required_sections,
-                                    budget_caps=caps, allowed_modes=allowed)
+        plan, meta = scheduler.plan_request(request, budget_caps=caps)
     meta["scheduler_elapsed_seconds"] = round(time.time() - started, 3)
     meta["scheduler_calls"] = ledger.summary()["call_count"]
     ledger.finish("completed")
@@ -87,9 +121,10 @@ def _run_orchestrated(request, *, workspace, plan_only) -> int:
     print(json.dumps({"orchestration_plan": plan.as_dict(), "plan_meta": meta,
                       "root_job_id": root_job_id},
                      ensure_ascii=False, indent=2), file=sys.stderr)
-    if plan_only:
-        return 0
-    executor = OrchestrationExecutor(workspace_root=workspace, settings=settings, llm=None)
+    if llm is None and plan.mode in ("debate", "dynamic_team"):
+        from src.harness.models import factory
+        llm = factory.build_adapter(request.profile, settings, mode=request.mode)
+    executor = OrchestrationExecutor(workspace_root=workspace, settings=settings, llm=llm)
     record = executor.execute_plan(request, plan, budget_caps=caps, plan_meta=meta,
                                    root_job_id=root_job_id)
     record["mode_effective"] = plan.mode
@@ -112,6 +147,16 @@ def _run_orchestrated(request, *, workspace, plan_only) -> int:
 
 
 def main():
+    """解析 CLI 参数并分派到普通运行、编排、续跑或追问改稿。
+
+    本函数是命令行边界：它先把 ``args`` 中的短选项名映射到
+    ``TaskRequest`` 字段，再执行输入互斥校验。任何 ``ValueError``、
+    配置错误或未预期异常都会输出不含请求正文和密钥的结构化错误。
+
+    该函数会读取配置文件、创建运行产物并可能发起模型/网络调用。显式
+    ``--resume-job`` 与 ``--revise-job`` 要求 ``--workspace``，避免误操作
+    默认目录中的同名任务。
+    """
     parser = argparse.ArgumentParser(description="运行任务并保存根任务账本")
     parser.add_argument("task", nargs="?")
     parser.add_argument("--mode", choices=("mock", "real"), default="mock")
@@ -161,11 +206,17 @@ def main():
     task = args.pop("task")
     orchestration = args.pop("orchestration")
     plan_only = args.pop("plan_only")
+    # argparse 使用单数参数名方便用户输入，TaskRequest 使用复数集合；
+    # 在这里一次性完成映射，避免请求对象依赖 CLI 命名。
     args["orchestration"] = orchestration   # D1-01：方式进入统一请求快照
     args["required_sections"] = tuple(args.pop("require_section"))
     args["forbidden_claims"] = tuple(args.pop("forbid_claim"))
     args["key_facts"] = tuple(args.pop("key_fact"))
     try:
+        if plan_only and (resume_job or revise_job or args["flow"] != "research"):
+            parser.error("--plan-only 仅用于新的 research 任务")
+        # 续跑与改稿是带状态的独立入口，必须先于新任务构造执行；两者都
+        # 要求显式工作区，不能根据当前目录猜测任务归属。
         if resume_job:
             if not workspace:
                 parser.error("--resume-job 需要 --workspace 指向任务所在工作区")
@@ -188,7 +239,9 @@ def main():
             request = TaskRequest(task=task, **args)
         except ValueError as e:
             parser.error(str(e))
-        if request.flow == "research" and request.orchestration != "fixed":
+        # 只有非 fixed 的研究任务进入自适应编排；fixed 直接走标准研究链，
+        # 通用 agent flow 也保持既有 ResearchApplication 入口。
+        if request.flow == "research" and (plan_only or request.orchestration != "fixed"):
             raise SystemExit(_run_orchestrated(request, workspace=workspace,
                                                plan_only=plan_only))
         app = ResearchApplication(request, workspace_root=workspace)
@@ -201,6 +254,7 @@ def main():
                           "message": str(e)}, ensure_ascii=False))
         raise SystemExit(1) from None
     except Exception as e:
+        # 异常消息只格式化类型与文本，不附加请求头、模型 Key 或资料正文。
         print(json.dumps({"status": "failed", "error_type": type(e).__name__,
                           "message": str(e)}, ensure_ascii=False))
         raise SystemExit(1) from None

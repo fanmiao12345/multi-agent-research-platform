@@ -10,6 +10,10 @@ Mock 报告输出：
 
 运行：python -m eval.benchmark            （默认 Mock 大脑）
       python -m eval.benchmark --task b01
+
+这是运行时冒烟评测，不是业务验收：它用同一套 ``ResearchApplication`` 跑
+小数据集，检查路由/工具轨迹/终止原因是否满足声明。Mock 与真实结果分开
+落盘；只有模式、模型、provider 和选中任务集合一致时才允许做历史比较。
 """
 
 from __future__ import annotations
@@ -19,7 +23,9 @@ import json
 import math
 import os
 import sys
+from collections import defaultdict, deque
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 
 EVAL_DIR = Path(__file__).resolve().parent
@@ -29,18 +35,44 @@ PROJECT_ROOT = EVAL_DIR.parent
 
 
 def load_dataset() -> dict:
+    """读取内置基准数据集；格式/IO 错误直接抛给启动器。"""
     return json.loads(DATASET_PATH.read_text(encoding="utf-8"))
 
 
 def _read_trace(run_dir: str) -> list[dict]:
+    """读取一次运行目录中的 JSONL trace，跳过空行。"""
     lines = (Path(run_dir) / "trace.jsonl").read_text(encoding="utf-8").splitlines()
     return [json.loads(x) for x in lines if x.strip()]
+
+
+def _observe_requested_arguments(adapter):
+    pending = defaultdict(deque)
+    chat = adapter.chat
+
+    @wraps(chat)
+    def observe(*args, **kwargs):
+        reply = chat(*args, **kwargs)
+        for call in reply.tool_calls:
+            pending[(call.id, call.name)].append(call.arguments)
+        return reply
+
+    adapter.chat = observe
+    return pending
 
 
 def run_benchmark(workspace_root: Path, run_only_safe: bool = True,
                   task_filter: str | None = None, *, mode: str = "mock",
                   settings=None, profile_name=None, max_cost: float | None = None) -> dict:
-    """执行评测，返回报告 dict（不落盘）。workspace_root 由调用方管理。"""
+    """执行评测，返回报告 dict（不落盘）。workspace_root 由调用方管理。
+
+    ``run_only_safe`` 只允许真实模式关闭，防止拿 Mock 冒充实测；
+    真实模式还要求非负有限 ``max_cost`` 作为每任务预算阈值。每个任务逐个
+    运行，若工具能力缺失、仅 Mock 可测或预算已尽则记录明确跳过原因。
+
+    单个任务异常保留失败行且真实批次在用量未知时停止，避免潜在费用失控。
+    报告只写异常类型而不是 SDK 响应正文，原始运行详情留在各自 workspace。
+    本函数会创建运行产物并调用模型，但不会写 benchmark 报告文件。
+    """
     from eval.evaluators import e2e as e2e_eval
     from eval.evaluators import tool_metrics, trajectory
     from src.application.request import TaskRequest
@@ -62,9 +94,12 @@ def run_benchmark(workspace_root: Path, run_only_safe: bool = True,
     llm = build_adapter(profile_name, settings, mode=mode)
     if getattr(llm, "run_mode", None) != mode:
         raise ValueError("实际适配器与评测模式不一致，已停止")
+    requested = _observe_requested_arguments(llm)
     available = {t.name for t in ToolRegistry.with_builtins().list()}
     spent, budget_unknown = 0.0, False
     results = []
+    # ---- 段落意图：逐任务执行与预算闸门 ----
+    # 每个任务重新经过统一应用入口，评测不能另走一条简化推理链。
     for task in dataset["tasks"]:
         if task_filter and task["id"] != task_filter:
             continue
@@ -84,6 +119,7 @@ def run_benchmark(workspace_root: Path, run_only_safe: bool = True,
             results.append(entry)
             continue
         holder = {}
+        requested.clear()
         try:
             outcome = ResearchApplication(TaskRequest(
                 task["task"], mode=mode, max_iterations=5,
@@ -106,6 +142,14 @@ def run_benchmark(workspace_root: Path, run_only_safe: bool = True,
             if not budget_unknown:
                 spent += cost
         events = _read_trace(outcome.workspace_dir)
+        for event in events:
+            if event.get("type") == "tool_call":
+                arguments = requested.get((event.get("tool_call_id"), event.get("name")))
+                if arguments:
+                    event["arguments"] = arguments.popleft()
+        requested.clear()
+        # ---- 段落意图：多视角评分 ----
+        # 工具正确性、轨迹行为和最终结果分别计算，避免单一成功率掩盖过程问题。
         entry["outcome"] = {
             "final_text": outcome.final_text,
             "termination_reason": outcome.termination_reason,
@@ -130,6 +174,12 @@ def run_benchmark(workspace_root: Path, run_only_safe: bool = True,
 
 
 def aggregate(dataset: dict, results: list[dict]) -> dict:
+    """把逐任务结果聚合成总数与分类统计。
+
+    成功率分母只包含真正执行过的任务，跳过任务单独计数；比例为 ``None``
+    表示没有执行样本，不能当作 0% 或 100%。分类集合来自数据集元数据，
+    没有执行样本的类别不会出现在报告中。
+    """
     executed = [r for r in results if r["status"] in ("passed", "failed")]
     passed = [r for r in executed if r["status"] == "passed"]
     skipped = [r for r in results if r["status"] == "skipped"]
@@ -165,6 +215,7 @@ def aggregate(dataset: dict, results: list[dict]) -> dict:
 
 
 def _load_previous(mode="mock") -> dict | None:
+    """读取同模式上一版报告；缺失或损坏时返回 ``None``。"""
     path = REPORT_DIR / ("benchmark_real_report.json" if mode == "real" else "benchmark_report.json")
     if path.exists():
         try:
@@ -175,6 +226,12 @@ def _load_previous(mode="mock") -> dict | None:
 
 
 def render_markdown(report: dict, previous: dict | None) -> str:
+    """渲染便于人工审阅的 Markdown 报告。
+
+    只有上一版的 name/mode/brain/provider/selected_ids 全部一致时才展示
+    成功率差值，避免把不同模型或不同任务集合的分数直接相减。所有内容来自
+    已生成报告，不重新计算业务真值。
+    """
     lines = [f"# Benchmark Report：{report['meta']['name']}",
              f"- 生成时间：{report['meta']['generated_at']}",
              f"- 模式：{report['meta']['mode']}（运行器冒烟测试，不代表研究写作业务验收）",
@@ -220,6 +277,7 @@ def render_markdown(report: dict, previous: dict | None) -> str:
 
 
 def fmt_pct(value, signed: bool = False) -> str:
+    """把 0~1 比例格式化百分比；``None`` 显示破折号，可选带正号。"""
     if value is None:
         return "—"
     sign = "+" if signed and value > 0 else ""
@@ -227,6 +285,12 @@ def fmt_pct(value, signed: bool = False) -> str:
 
 
 def main() -> None:
+    """解析命令行、创建隔离运行目录、执行评测并写 JSON/Markdown 报告。
+
+    ``--no-skip`` 必须显式配合真实模式和成本阈值；本入口不会自动切到付费
+    模式。报告写入固定的 ``eval/reports``，每次运行正文则放在带时间戳的
+    workspace 下，便于复用和区分批次。
+    """
     parser = argparse.ArgumentParser(description="Agent Benchmark（步骤 31-36）")
     parser.add_argument("--task", default=None, help="只跑指定任务 id")
     parser.add_argument("--mode", choices=("mock", "real"), default="mock")

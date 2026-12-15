@@ -6,6 +6,9 @@ application/pipeline/material.py —— 素材包阶段（S3-05）
 - 冲突不得被模型"解决"：status 强制 open，出现 resolved/closed 一律改回并记 issue
   （不允许无依据消解矛盾，材料缺什么如实列 gap）；
 - 转载/重复来源由程序从来源登记直接生成（不占模型调用）。
+
+素材包会送入提纲和写作提示，因此只保留已验证 id 与人类可读来源名；冲突即使
+模型给出 resolved/closed 也会被强制保持 open 并留下 issue。
 """
 from __future__ import annotations
 
@@ -14,7 +17,13 @@ from src.application.pipeline.prompts import build_material_messages
 from src.harness.model_gateway import model_call
 from src.harness.structured import extract_json
 
-MAX_ITEMS = 200
+def _bounded_list(value, limit, label, issues):
+    if not isinstance(value, list):
+        return []
+    if len(value) > limit:
+        issues.append({"severity": "warn", "code": "limit",
+                       "message": f"{label}超过 {limit} 项，已截断"})
+    return value[:limit]
 
 
 def run_material_stage(llm, goal: str, evidence_items: list[dict],
@@ -23,6 +32,8 @@ def run_material_stage(llm, goal: str, evidence_items: list[dict],
 
     labels：source_id → 可读来源名；用于把证据列表渲染给模型，避免内部 id
     被抄进素材包 statement（Q3-01 第 2 批根因，见 prompts.format_evidence_block）。
+    主题/要点/冲突都限量并做 id 校验；无效条目按 warn/error 记录后丢弃。最多
+    尝试两次结构化解析，仍失败不留半成品。
     """
     from src.application.pipeline.prompts import format_evidence_block
     known = {item["evidence_id"] for item in evidence_items}
@@ -46,41 +57,39 @@ def run_material_stage(llm, goal: str, evidence_items: list[dict],
             break
     issues: list[dict] = []
     if not data:
-        raise StageError("material", "素材包输出不是合法 JSON 对象"
-                         + (f"；原始回复片段：{raw[:200]}" if raw else ""))
-    topics = data.get("topics") if isinstance(data.get("topics"), list) else []
+        raise StageError("material", "素材包输出不是合法 JSON 对象")
+    topics = _bounded_list(data.get("topics"), 10, "素材主题", issues)
     pack = MaterialPack()
     for topic in topics:
         if not isinstance(topic, dict):
             issues.append({"severity": "warn", "code": "format",
                            "message": "素材主题不是对象，已跳过"})
             continue
-        name = (topic.get("name") or "").strip()
+        name = str(topic.get("name") or "").strip()[:80]
         points = []
-        for point in (topic.get("points") or []) if isinstance(topic.get("points"), list) else []:
+        for point in _bounded_list(topic.get("points"), 8, "主题要点", issues):
             if not isinstance(point, dict):
                 continue
-            evidence_id = (point.get("evidence_id") or "").strip()
-            statement = (point.get("statement") or "").strip()
+            evidence_id = str(point.get("evidence_id") or "").strip()
+            statement = str(point.get("statement") or "").strip()
             if evidence_id not in known:
                 issues.append({"severity": "error", "code": "citation",
-                               "message": f"素材引用了不存在的证据 {evidence_id}，已丢弃"})
+                               "message": "素材引用了不存在的证据，已丢弃"})
                 continue
-            if not statement:
+            if not statement or len(statement) > 60:
                 issues.append({"severity": "warn", "code": "format",
-                               "message": f"{evidence_id} 的陈述为空，已丢弃"})
+                               "message": f"{evidence_id} 的陈述为空或超过 60 字符，已丢弃"})
                 continue
             points.append({"evidence_id": evidence_id, "statement": statement})
-            if len(points) >= MAX_ITEMS:
-                break
         if name or points:
             pack.topics.append({"name": name or "（未命名主题）", "points": points})
     # 冲突：只允许 open（S3-05 无依据消解矛盾禁令）
-    for conflict in data.get("conflicts") or []:
+    for conflict in _bounded_list(data.get("conflicts"), 5, "冲突", issues):
         if not isinstance(conflict, dict):
             continue
-        statement = (conflict.get("statement") or "").strip()
-        ids = [x for x in (conflict.get("evidence_ids") or []) if isinstance(x, str)]
+        statement = str(conflict.get("statement") or "").strip()[:120]
+        raw_ids = _bounded_list(conflict.get("evidence_ids"), 8, "冲突证据", issues)
+        ids = list(dict.fromkeys(x for x in raw_ids if isinstance(x, str)))
         if not statement or len(ids) < 2 or any(x not in known for x in ids):
             issues.append({"severity": "warn", "code": "format",
                            "message": "冲突条目缺少表述或证据 id 无效，已丢弃"})
@@ -88,17 +97,16 @@ def run_material_stage(llm, goal: str, evidence_items: list[dict],
         status = str(conflict.get("status") or "open").strip().lower()
         if status not in ("open",):
             issues.append({"severity": "error", "code": "conflict",
-                           "message": f"模型试图把冲突 {ids} 记为 {status}；"
-                                      "无依据的消解不被允许，已强制为 open 并列入缺口"})
+                           "message": f"模型试图无依据消解冲突 {ids}，已保留为 open"})
         pack.conflicts.append({"statement": statement, "evidence_ids": ids,
                                "status": "open"})
-    for gap in data.get("gaps") or []:
+    for gap in _bounded_list(data.get("gaps"), 5, "缺口", issues):
         if not isinstance(gap, dict):
             continue
-        question = (gap.get("question") or "").strip()
+        question = str(gap.get("question") or "").strip()[:120]
         if question:
             pack.gaps.append({"question": question,
-                              "missing": (gap.get("missing") or "").strip()})
+                              "missing": str(gap.get("missing") or "").strip()[:120]})
     return pack, issues
 
 
@@ -108,6 +116,7 @@ def fill_duplicates(pack: MaterialPack, sources_index: list[dict]) -> list[dict]
     Q3-01 第 2 批：duplicate_of 原本是内部 source_id（src_xxxx），渲染进素材包后
     被写进交付正文（o03「粘贴文本 2 与 src_010915e256 实质相同」）。现在统一换成
     可读来源名，交给模型的两侧都是人能看懂的名字。
+    该函数只修改传入 pack 的 duplicates 字段并返回列表，不读正文、不调用模型。
     """
     labels = {}
     for record in sources_index:
@@ -124,6 +133,11 @@ def fill_duplicates(pack: MaterialPack, sources_index: list[dict]) -> list[dict]
 
 
 def render_material(pack: MaterialPack) -> str:
+    """把素材包渲染成人可读的 Markdown 检查点文本。
+
+    开放冲突、缺口和重复来源分别成节；没有主题时也保留总标题，便于后续
+    提纲阶段读取稳定的阶段产物。
+    """
     lines = ["# 素材包", ""]
     for topic in pack.topics:
         lines.append(f"## {topic['name']}")

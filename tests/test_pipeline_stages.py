@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""测试：研究写作链阶段与 runner（S3-04~13 / B5）。"""
+"""测试：研究写作链阶段与 runner（S3-04~13 / B5）。
+
+守护证据定位、素材冲突/缺口、提纲章节、初稿引用、双层审校、有限修订、
+预算停止和 accepted/draft/unable 分级；脚本化大脑覆盖正常与故障分支。
+"""
 import json
 import re
 from pathlib import Path
@@ -24,6 +28,7 @@ from src.harness.storage.sources import SourceStore
 
 
 def _store_with(job_dir, texts):
+    """把若干粘贴文本写入测试来源库。"""
     store = SourceStore(job_dir)
     for index, text in enumerate(texts, start=1):
         store.add_paste(text, display_index=index)
@@ -37,7 +42,10 @@ TEXTS = [
 
 
 def test_evidence_stage_locates_quotes_and_drops_bogus():
+    """验证证据阶段只保留可在原文定位且标注合法的条目。"""
     class Brain:
+        """返回三条包含真实、伪造和非法标签证据的桩大脑。"""
+
         model_name = "stub"
         run_mode = "mock"
         calls = 0
@@ -60,7 +68,31 @@ def test_evidence_stage_locates_quotes_and_drops_bogus():
     assert Brain.calls == 1
 
 
+def test_evidence_windows_locate_tail_and_reject_quotes_from_other_windows(monkeypatch):
+    monkeypatch.setattr("src.application.pipeline.evidence.SOURCE_TEXT_BUDGET", 100)
+    text = "开头结论。\n\n" + "填" * 390 + "\n\n结尾事实。"
+
+    class Brain:
+        calls = 0
+
+        def chat(self, messages, tools=None):
+            self.calls += 1
+            return ChatResult(content=json.dumps({"items": [
+                {"fact": "结尾事实", "tag": "F", "quote": "结尾事实。"},
+                {"fact": "超长" * 31, "tag": "F", "quote": "结尾事实。"},
+                {"fact": "超出条目配额", "tag": "F", "quote": "填"},
+            ]}))
+
+    brain = Brain()
+    items, issues = extract_source_evidence(brain, "抽取结尾结论", {"source_id": "src_x", "text": text})
+    assert brain.calls == 4
+    assert len(items) == 1 and text[items[0].start:items[0].end] == "结尾事实。"
+    assert items[0].start == text.index("结尾事实。") and items[0].locator["paragraph"] == 2
+    assert {issue["code"] for issue in issues} == {"coverage", "citation", "format"}
+
+
 def test_evidence_store_ids_and_citations():
+    """验证证据编号格式、引用提取顺序和编号生成。"""
     store = EvidenceStore(Path("x") / "job")
     assert store.is_id("E-001") and not store.is_id("E-x")
     assert collect_citations("先看[E-001]，再看[E-002][E-001]") == ["E-001", "E-002", "E-001"]
@@ -68,7 +100,10 @@ def test_evidence_store_ids_and_citations():
 
 
 def test_material_stage_validates_ids_and_forces_conflict_open():
+    """验证素材阶段过滤伪证据、清空空主张并强制冲突 open。"""
     class Brain:
+        """返回含非法证据 id 和 resolved 冲突的素材 JSON。"""
+
         model_name = "stub"
         run_mode = "mock"
 
@@ -100,7 +135,10 @@ def test_material_stage_validates_ids_and_forces_conflict_open():
 
 
 def test_outline_stage_filters_bad_ids_and_requires_sections():
+    """验证提纲过滤不可用证据并要求至少一个有效章节。"""
     class Brain:
+        """返回含 E-999 和空标题的提纲响应。"""
+
         model_name = "stub"
         run_mode = "mock"
 
@@ -119,6 +157,8 @@ def test_outline_stage_filters_bad_ids_and_requires_sections():
     assert cannot_answer is None
 
     class EmptyBrain:
+        """返回只有空标题的提纲响应。"""
+
         model_name = "stub"
         run_mode = "mock"
 
@@ -132,10 +172,13 @@ def test_outline_stage_filters_bad_ids_and_requires_sections():
 def test_outline_stage_cannot_answer_honored_only_without_sections():
     """S8 unable 机制：证据完全无法支撑任务时，模型可声明 cannot_answer（须带原因与缺失）。"""
     class CannotAnswerBrain:
+        """在提纲阶段只返回 cannot_answer 的桩大脑。"""
+
         model_name = "stub"
         run_mode = "mock"
 
         def chat(self, messages, tools=None):
+            """校验提示词含无法完成出口并返回原因和缺失项。"""
             prompt = "\n".join(m["content"] or "" for m in messages)
             assert "cannot_answer" in prompt          # 提示词已声明该出口
             return ChatResult(content=json.dumps({"cannot_answer": {
@@ -148,7 +191,10 @@ def test_outline_stage_cannot_answer_honored_only_without_sections():
         "reason": "资料不含竞品X任何报价信息", "missing": ["竞品X定价"]}
 
     class BothBrain(CannotAnswerBrain):
+        """同时返回章节和 cannot_answer 的桩大脑。"""
+
         def chat(self, messages, tools=None):
+            """验证有章节时忽略 cannot_answer 并记录问题。"""
             return ChatResult(content=json.dumps({
                 "title": "报告",
                 "sections": [{"heading": "背景", "required_evidence": ["E-001"]}],
@@ -161,7 +207,10 @@ def test_outline_stage_cannot_answer_honored_only_without_sections():
     assert any(i["code"] == "cannot_answer" for i in issues2)
 
     class IncompleteBrain(CannotAnswerBrain):
+        """返回缺少 missing 清单的 cannot_answer。"""
+
         def chat(self, messages, tools=None):
+            """返回不完整无法完成声明。"""
             return ChatResult(content=json.dumps(
                 {"cannot_answer": {"reason": "只有理由没有缺失清单"}}))
 
@@ -170,7 +219,10 @@ def test_outline_stage_cannot_answer_honored_only_without_sections():
 
 
 def test_draft_stage_rejects_bad_outputs():
+    """验证初稿缺 report_markdown 或长度过短都报阶段错误。"""
     class NoField:
+        """返回不含报告字段的 JSON。"""
+
         model_name = "stub"
         run_mode = "mock"
 
@@ -178,6 +230,8 @@ def test_draft_stage_rejects_bad_outputs():
             return ChatResult(content='{"x": 1}')
 
     class Short:
+        """返回过短正文的 JSON。"""
+
         model_name = "stub"
         run_mode = "mock"
 
@@ -190,6 +244,7 @@ def test_draft_stage_rejects_bad_outputs():
 
 
 def test_program_checks_citations_coverage_sections_markers():
+    """验证程序审校发现未解析引用、覆盖缺失和章节缺失。"""
     sections = []
     from src.application.pipeline.model import OutlineSection
     sections.append(OutlineSection("背景", "b", ["E-001"], require_fact_markers=True))
@@ -203,7 +258,10 @@ def test_program_checks_citations_coverage_sections_markers():
 
 
 def test_model_review_verdict_override():
+    """验证模型自报 accepted 遇 error 问题会改为 needs_revision。"""
     class Brain:
+        """返回 error issue 但自报 accepted 的审校桩。"""
+
         model_name = "stub"
         run_mode = "mock"
 
@@ -216,6 +274,8 @@ def test_model_review_verdict_override():
     assert issues[0].severity == "error"
 
     class NoJson:
+        """返回非 JSON 审校输出。"""
+
         model_name = "stub"
         run_mode = "mock"
 
@@ -232,12 +292,14 @@ class PipelineBrain:
     provider = "stub"
 
     def __init__(self, mode="good", usage=None):
+        """保存脚本模式、用量和阶段记录。"""
         self.mode = mode
         self.usage = usage or {"prompt_tokens": 20, "completion_tokens": 8}
         self.purposes = []
         self._draft_count = 0
 
     def chat(self, messages, tools=None):
+        """按系统提示识别阶段并返回脚本化结果。"""
         system = next(m["content"] for m in messages if m["role"] == "system")
         user = next((m["content"] or "") for m in messages if m["role"] == "user")
         purpose = self._purpose(system)
@@ -246,6 +308,7 @@ class PipelineBrain:
 
     @staticmethod
     def _purpose(system):
+        """从系统提示标记识别研究链阶段。"""
         for marker, name in (("证据提取器", "evidence"), ("素材整理器", "material"),
                              ("提纲规划器", "outline"), ("报告写作者", "draft"),
                              ("审校员", "review")):
@@ -254,6 +317,7 @@ class PipelineBrain:
         return "unknown"
 
     def _reply(self, purpose, system, user):
+        """生成指定阶段的 JSON 响应。"""
         if purpose == "evidence":
             return self._evidence(user)
         if purpose == "material":
@@ -277,9 +341,11 @@ class PipelineBrain:
 
     @staticmethod
     def _ids(user):
+        """按出现顺序提取用户提示中的唯一证据 id。"""
         return list(dict.fromkeys(re.findall(r"E-\d{3}", user)))
 
     def _draft(self, user):
+        """依据提纲提取结果生成覆盖引用和标注的报告。"""
         self._draft_count += 1
         ids = self._ids(user)
         outline = re.search(r"报告标题：([^\n]+)", user)
@@ -311,6 +377,7 @@ class PipelineBrain:
 
     @staticmethod
     def _evidence(user):
+        """从来源全文块抽取少量可定位引用。"""
         start = user.find("---- 来源全文开始 ----")
         end = user.find("---- 来源全文结束 ----")
         body = user[start + len("---- 来源全文开始 ----"):end] if start >= 0 else user
@@ -325,6 +392,7 @@ class PipelineBrain:
 
 
 def _run_pipeline(tmp_path, mode="good", brain_override=None, **kwargs):
+    """创建临时来源并运行完整研究链，返回结果、大脑和目录。"""
     job_dir = tmp_path / "job"
     store = _store_with(job_dir, TEXTS)
     brain = brain_override or PipelineBrain(mode=mode)
@@ -333,6 +401,7 @@ def _run_pipeline(tmp_path, mode="good", brain_override=None, **kwargs):
 
 
 def test_pipeline_full_chain_accepted(tmp_path):
+    """验证完整干净链产出 accepted、产物版本和可定位引用。"""
     result, brain, job_dir, _ = _run_pipeline(tmp_path)
     assert result.draft_level == "accepted"
     assert result.termination_reason == "success"
@@ -354,6 +423,7 @@ def test_pipeline_full_chain_accepted(tmp_path):
 
 
 def test_pipeline_revises_once_until_clean(tmp_path):
+    """验证审校要求一次修订后生成新报告版本且旧稿保留。"""
     result, brain, job_dir, _ = _run_pipeline(tmp_path, mode="missing_once")
     assert result.draft_level == "accepted"
     assert result.revised_rounds == 1
@@ -368,6 +438,7 @@ def test_pipeline_revises_once_until_clean(tmp_path):
 
 
 def test_pipeline_exhausts_revision_rounds_and_delivers_draft(tmp_path):
+    """验证修订达到上限仍不合格时交付 draft 而非假 accepted。"""
     result, brain, _, _ = _run_pipeline(tmp_path, mode="stubborn", max_revision_rounds=2)
     assert result.draft_level == "draft"
     assert result.termination_reason == "incomplete"
@@ -377,6 +448,7 @@ def test_pipeline_exhausts_revision_rounds_and_delivers_draft(tmp_path):
 
 
 def test_pipeline_budget_stop_saves_partial_and_marks_draft(tmp_path):
+    """验证预算停止保存草稿与阶段记录并标记 budget_exceeded。"""
     job_dir = tmp_path / "job"
     store = _store_with(job_dir, TEXTS)
     ledger = JobLedger(job_dir.parent / "job_ledger", _request_like())
@@ -391,6 +463,7 @@ def test_pipeline_budget_stop_saves_partial_and_marks_draft(tmp_path):
 
 
 def _request_like():
+    """构造用于账本的最小研究任务请求。"""
     from src.application.request import TaskRequest
     return TaskRequest("整理并写作", max_calls=1)
 
@@ -419,7 +492,10 @@ def test_pipeline_revision_no_change_guard(tmp_path):
     seen = {"drafts": 0}
 
     class EchoBrain(PipelineBrain):
+        """改稿阶段始终回显原始基稿的桩大脑。"""
+
         def _draft(self, user):
+            """始终原样回显基稿，模拟无变化改稿。"""
             seen["drafts"] += 1
             return json.dumps({"report_markdown": base}, ensure_ascii=False)
     result = run_research_pipeline(llm=EchoBrain(), job_dir=job_dir,
@@ -541,7 +617,10 @@ def test_pipeline_self_declared_inability_caps_delivery(tmp_path):
     """链内集成：写作者自述无法完成 → 交付等级被程序层封顶，不再判 accepted。"""
 
     class UnableBrain(PipelineBrain):
+        """在提纲和初稿中声明无法完成任务的桩大脑。"""
+
         def _reply(self, purpose, system, user):
+            """提纲阶段返回无法完成章节，其余阶段复用基类。"""
             if purpose == "outline":
                 return json.dumps({"title": "桩报告", "sections": [
                     {"heading": "无法完成的部分", "required_evidence": []},
@@ -549,6 +628,7 @@ def test_pipeline_self_declared_inability_caps_delivery(tmp_path):
             return super()._reply(purpose, system, user)
 
         def _draft(self, user):
+            """返回带自述无法完成内容的报告。"""
             return ("# 桩报告\n\n## 无法完成的部分\n\n本次检索服务不可用，"
                     "无法给出该问题的最新结论【E-001】〔推断〕。\n\n"
                     "## 已有证据\n\n试点共40人【E-002】〔事实〕。\n")
@@ -682,7 +762,10 @@ def test_pipeline_reviewer_unavailable_keeps_draft(tmp_path):
     """O-13：审校模型两次输出均非 JSON 时，保留草稿而不是整篇丢成 failed。"""
 
     class BadReviewBrain(PipelineBrain):
+        """每次审校都返回非 JSON 的桩大脑。"""
+
         def _reply(self, purpose, system, user):
+            """审校阶段返回乱码，其他阶段复用正常脚本。"""
             if purpose == "review":
                 return "这不是JSON"
             return super()._reply(purpose, system, user)
@@ -696,6 +779,7 @@ def test_pipeline_reviewer_unavailable_keeps_draft(tmp_path):
 
 
 def test_pipeline_no_sources_and_no_evidence(tmp_path):
+    """验证无来源和无证据分别交付 draft/unable 且不编造报告。"""
     job_dir = tmp_path / "job"
     empty = SourceStore(job_dir)
     result = run_research_pipeline(llm=PipelineBrain(), job_dir=job_dir, store=empty,
@@ -704,7 +788,10 @@ def test_pipeline_no_sources_and_no_evidence(tmp_path):
     assert "没有可用资料" in result.message
 
     class EmptyEvidenceBrain(PipelineBrain):
+        """证据阶段始终返回空 items 的桩大脑。"""
+
         def _evidence(self, user):
+            """返回空证据列表。"""
             return json.dumps({"items": []})
     store = _store_with(job_dir.parent / "job2", TEXTS)
     result = run_research_pipeline(llm=EmptyEvidenceBrain(), job_dir=job_dir.parent / "job2",
@@ -718,7 +805,10 @@ def test_pipeline_cannot_answer_yields_unable(tmp_path):
     """提纲阶段声明 cannot_answer（原因+缺失清单）→ 链交付 unable，不写编造报告。"""
 
     class CannotAnswerBrain(PipelineBrain):
+        """在提纲阶段返回无法完成说明的桩大脑。"""
+
         def _reply(self, purpose, system, user):
+            """提纲阶段返回 cannot_answer，其余阶段保持正常。"""
             if purpose == "outline":
                 return json.dumps({"cannot_answer": {
                     "reason": "资料不含竞品X定价信息", "missing": ["竞品X定价"]}},
@@ -743,6 +833,7 @@ REQ_OK_REPORT = ("# 报告\n\n## 一、资料目录\n\n- 材料一 [E-001]\n\n"
 
 
 def test_hard_requirement_issues_and_stats():
+    """验证必需章节阻塞、禁语/关键事实仅警告并记录统计。"""
     issues, stats = hard_requirement_issues(REQ_OK_REPORT, REQ_FULL)
     assert issues == []  # 编号前缀不误伤；关键事实逐字出现
     assert stats == {"required_sections_total": 2, "required_section_hits": 2,
@@ -765,13 +856,16 @@ def test_hard_requirement_issues_and_stats():
 
 
 def test_outline_stage_appends_task_required_sections():
+    """验证任务必需章节被补入提纲且已存在时不重复。"""
     seen: dict = {}
 
     class OutlineBrain:
+        """返回单背景章节并记录用户提示的桩大脑。"""
         model_name = "stub"
         run_mode = "mock"
 
         def chat(self, messages, tools=None):
+            """保存提示并返回固定提纲。"""
             seen["user"] = next(m["content"] for m in messages if m["role"] == "user")
             return ChatResult(content=json.dumps({"title": "报告", "sections": [
                 {"heading": "背景", "required_evidence": ["E-001"]}]},
@@ -786,7 +880,10 @@ def test_outline_stage_appends_task_required_sections():
     assert "必须出现的章节" in seen["user"] and "资料目录" in seen["user"]
 
     class AlreadyThereBrain(OutlineBrain):
+        """提纲中已包含全部必需章节的桩大脑。"""
+
         def chat(self, messages, tools=None):
+            """返回已含必需章节的固定提纲。"""
             return ChatResult(content=json.dumps({"title": "报告", "sections": [
                 {"heading": "一、资料目录", "required_evidence": ["E-001"]},
                 {"heading": "覆盖范围", "required_evidence": ["E-001"]}]},
@@ -799,6 +896,7 @@ def test_outline_stage_appends_task_required_sections():
 
 
 def test_pipeline_accepts_when_hard_requirements_met(tmp_path):
+    """验证硬约束全部满足时 accepted 并持久化统计快照。"""
     result, _, job_dir, _ = _run_pipeline(tmp_path, hard_requirements=REQ_SECTIONS)
     assert result.draft_level == "accepted"
     assert result.hard_checks["required_section_hits"] == 2
@@ -812,7 +910,10 @@ def test_pipeline_blocks_acceptance_when_required_section_missing(tmp_path):
     """模拟 o08：正文缺任务要求的章节 → 程序层判 error，耗尽修订后交付 draft。"""
 
     class DropRequiredSection(PipelineBrain):
+        """生成报告时主动删除必需章节的桩大脑。"""
+
         def _draft(self, user):
+            """过滤掉包含“覆盖范围”的整个章节。"""
             report = super()._draft(user)
             kept, skip = [], False
             for line in report.splitlines():
@@ -840,7 +941,10 @@ def test_pipeline_flags_forbidden_claim_without_blocking(tmp_path):
     """S8-C：禁语疑似命中只记 warn 与读数，程序层不自行阻塞验收；判定交评测/人工。"""
 
     class LeakForbidden(PipelineBrain):
+        """在正常报告后追加禁语的桩大脑。"""
+
         def _draft(self, user):
+            """返回带疑似禁语命中的报告。"""
             return super()._draft(user) + "\n全体参与者75%满意。\n"
 
     requirements = HardRequirements(forbidden_claims=("全体参与者75%满意",),

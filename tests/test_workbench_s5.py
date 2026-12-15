@@ -1,9 +1,16 @@
 # -*- coding: utf-8 -*-
-"""测试：S5 Web 工作台研究任务（队列/进度/取消/恢复/证据/导出/安全/重启持久）。"""
+"""测试：S5 Web 工作台研究任务（队列/进度/取消/恢复/证据/导出/安全/重启持久）。
+
+服务在临时 workspace 中真实运行 HTTP 和队列 worker，模型工厂替换为桩大脑。
+用例覆盖研究链生命周期、阶段边界取消、检查点续跑、写接口防护、重启持久化和
+自动恢复的安全分流，强调未知副作用必须转人工。
+"""
 import http.client
 import json
 import os
 import shutil
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -19,6 +26,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 @pytest.fixture()
 def client(monkeypatch):
+    """启动 S5 工作台、替换模型工厂并清理 worker 和临时目录。"""
     ws = os.path.join(ROOT, "workspaces", "_t_web5_" + uuid.uuid4().hex[:6])
     os.makedirs(ws, exist_ok=True)
     monkeypatch.setattr("src.harness.models.factory.build_adapter",
@@ -42,6 +50,7 @@ def client(monkeypatch):
 
 
 def _post(conn, path, payload=None, headers=None):
+    """发送 POST，返回状态、解析结果和响应头。"""
     body = json.dumps(payload) if payload is not None else ""
     conn.request("POST", path, body=body,
                  headers={"Content-Type": "application/json",
@@ -56,6 +65,7 @@ def _post(conn, path, payload=None, headers=None):
 
 
 def _get(conn, path, headers=None):
+    """发送 GET，返回状态、解析结果和响应头。"""
     conn.request("GET", path, headers=headers or {})
     resp = conn.getresponse()
     raw = resp.read().decode("utf-8")
@@ -67,6 +77,7 @@ def _get(conn, path, headers=None):
 
 
 def _wait_job(conn, job_id, predicate, timeout=20):
+    """轮询任务进度直到条件满足，超时输出最后状态便于诊断。"""
     deadline = time.monotonic() + timeout
     last = None
     while time.monotonic() < deadline:
@@ -82,6 +93,7 @@ def _wait_job(conn, job_id, predicate, timeout=20):
 
 
 def _submit_research(conn, **extra):
+    """提交标准研究任务并断言已进入队列。"""
     payload = {"task": "写一份带引用的整理报告", "flow": "research",
                "texts": ["甲资料：结论甲为 42%。\n乙资料：方法乙可复现。\n"],
                "max_calls": 20}
@@ -93,6 +105,7 @@ def _submit_research(conn, **extra):
 
 
 def test_research_job_full_lifecycle_and_views(client):
+    """研究任务应完成并暴露报告、证据、附件和队列列表。"""
     conn, ws, server, _ = client
     job_id = _submit_research(conn)
     progress = _wait_job(conn, job_id,
@@ -122,11 +135,14 @@ def test_research_job_full_lifecycle_and_views(client):
 
 
 def test_research_job_cancel_converges(client, monkeypatch):
+    """运行中的研究任务取消后应在阶段边界收敛并保留证据。"""
     conn, ws, server, _ = client
     calls = []
 
     class SlowBrain(S4Brain):
+        """在素材阶段阻塞以给取消请求留出窗口。"""
         def _reply(self, purpose, user):
+            """素材阶段休眠，其他阶段正常输出。"""
             if purpose == "material":
                 calls.append("material")
                 time.sleep(2.5)
@@ -150,11 +166,35 @@ def test_research_job_cancel_converges(client, monkeypatch):
     assert (job_dir / "evidence.json").exists()
 
 
+def test_fanout_preview_and_queued_execution_use_selected_mode(client):
+    conn, workspace, server, _ = client
+    payload = {"task": "写一份带引用的研究报告", "flow": "research", "mode": "mock",
+               "orchestration": "fanout", "max_calls": 50, "max_cost": 0.30,
+               "texts": ["第一段：结论甲为 42%。\n\n第二段：方法乙可复现。"]}
+    state = server.RequestHandlerClass.state
+    status, preview, _ = _post(conn, "/api/runs", {**payload, "plan_only": True})
+    assert status in (200, 202) and preview["plan"]["mode"] == "fanout"
+    assert not list((Path(workspace) / "jobs").glob("job_*"))
+    status, queued, _ = _post(conn, "/api/runs", payload)
+    assert status in (200, 202) and queued["status"] == "queued"
+    job_id = queued["job_id"]
+    _wait_job(conn, job_id, lambda _: state.queue.get(job_id)["status"] == "completed")
+    job_dir = Path(workspace) / "jobs" / job_id
+    record = json.loads((job_dir / "orchestration.json").read_text(encoding="utf-8"))
+    assert record["plan"]["mode"] == "fanout"
+    assert record["subtasks"] and all(item["child_job_id"] for item in record["subtasks"])
+    items = json.loads((job_dir / "evidence.json").read_text(encoding="utf-8"))["items"]
+    assert items and all(item["child_evidence_id"] for item in items)
+
+
 def test_research_job_resume_after_failure(client, monkeypatch):
+    """提纲失败后切回正常大脑可排队恢复为 accepted。"""
     conn, ws, server, _ = client
 
     class CrashBrain(S4Brain):
+        """在提纲阶段抛异常的测试大脑。"""
         def _reply(self, purpose, user):
+            """提纲阶段失败，其他阶段正常输出。"""
             if purpose == "outline":
                 raise RuntimeError("模拟进程中断")
             return super()._reply(purpose, user)
@@ -175,6 +215,7 @@ def test_research_job_resume_after_failure(client, monkeypatch):
 
 
 def test_write_api_security_guards(client):
+    """写接口应限制 Host、请求体大小和 Content-Type，读接口保持可读。"""
     conn, ws, server, _ = client
     payload = json.dumps({"task": "t"})
     status, _, _ = _post(conn, "/api/runs", json.loads(payload),
@@ -199,6 +240,7 @@ def test_write_api_security_guards(client):
 
 
 def test_jobs_survive_server_restart(client):
+    """新服务实例读取同一 SQLite 后应看到已完成任务。"""
     conn, ws, server, _ = client
     job_id = _submit_research(conn)
     _wait_job(conn, job_id, lambda d: (d.get("job_file") or {}).get("status") == "completed")
@@ -221,6 +263,7 @@ def test_jobs_survive_server_restart(client):
 
 
 def test_index_page_has_s5_panels(client):
+    """首页应包含任务表和硬约束字段并提交相应参数。"""
     conn, ws, server, _ = client
     conn.request("GET", "/")
     resp = conn.getresponse()
@@ -258,6 +301,7 @@ def test_research_job_hard_requirements_round_trip(client):
 
 
 def _stop_worker(state):
+    """请求停 worker 并等待其退出（有界超时）。"""
     state.stop_worker()
     with state.lock:
         worker = state._worker_thread
@@ -285,7 +329,68 @@ def _interrupt_research_job(conn, server, *, unknown_operation=False):
     return job_id, job_dir
 
 
+def test_worker_renews_lease_during_blocking_execution(tmp_path, monkeypatch):
+    from src.interfaces.web import workbench
+
+    state = workbench.WorkbenchState(tmp_path)
+    job_id = state.queue.submit(request={})
+    claim = state.queue.claim("test-owner", lease_seconds=20)[0]
+    original_expiry = state.queue.get(job_id)["lease_expires"]
+    refreshed = threading.Event()
+    heartbeat = state.queue.heartbeat
+
+    def record_heartbeat(owner, target, *, lease_seconds):
+        renewed = heartbeat(owner, target, lease_seconds=lease_seconds)
+        if renewed:
+            refreshed.set()
+        return renewed
+
+    def block_until_renewed(active):
+        assert refreshed.wait(2)
+        assert state.queue.get(job_id)["lease_expires"] > original_expiry
+        state.queue.release(active.lease_owner, active.job_id, to="completed")
+
+    monkeypatch.setattr(workbench, "_WORKER_HEARTBEAT_SECONDS", 0.01)
+    monkeypatch.setattr(state.queue, "heartbeat", record_heartbeat)
+    monkeypatch.setattr(state, "_execute_claim", block_until_renewed)
+    state._run_claim(claim)
+    assert state.queue.get(job_id)["status"] == "completed"
+
+
+def test_job_writer_lock_excludes_other_process_until_exit(tmp_path):
+    from src.interfaces.web.workbench import _exclusive_job_writer
+
+    lock_path = tmp_path / "job.lock"
+    ready_path = tmp_path / "holder.ready"
+    holder = subprocess.Popen([sys.executable, "-c", """
+import sys
+import time
+from pathlib import Path
+from src.interfaces.web.workbench import _exclusive_job_writer
+with _exclusive_job_writer(Path(sys.argv[1]), lambda: True) as acquired:
+    assert acquired
+    Path(sys.argv[2]).touch()
+    time.sleep(30)
+""", str(lock_path), str(ready_path)], cwd=ROOT)
+    try:
+        deadline = time.monotonic() + 10
+        while not ready_path.exists() and holder.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.025)
+        assert ready_path.exists() and holder.poll() is None
+        lease = iter((True, False))
+        with _exclusive_job_writer(lock_path, lambda: next(lease, False)) as acquired:
+            assert not acquired
+        assert holder.poll() is None
+    finally:
+        holder.terminate()
+        holder.wait(timeout=10)
+    deadline = time.monotonic() + 3
+    with _exclusive_job_writer(lock_path, lambda: time.monotonic() < deadline) as acquired:
+        assert acquired
+
+
 def test_start_background_scans_then_starts_worker(tmp_path):
+    """服务启动先扫描租约，再幂等拉起 worker。"""
     from src.interfaces.web.workbench import WorkbenchState
     state = WorkbenchState(tmp_path)
     calls = []
@@ -299,6 +404,7 @@ def test_start_background_scans_then_starts_worker(tmp_path):
 
 
 def test_resume_decision_keeps_orchestration_jobs_manual(tmp_path):
+    """有编排产物的任务不得自动恢复，必须留人工判断。"""
     from src.interfaces.web.workbench import WorkbenchState
     state = WorkbenchState(tmp_path)
     job_dir = tmp_path / "jobs" / ("job_" + "a" * 32)
@@ -312,6 +418,7 @@ def test_resume_decision_keeps_orchestration_jobs_manual(tmp_path):
 
 
 def test_queued_job_runs_when_server_starts(tmp_path, monkeypatch):
+    """启动时已排队任务应由新 worker 自动执行。"""
     from config.settings import Settings
     from src.application.request import TaskRequest
     from src.interfaces.web.workbench import WorkbenchState
@@ -345,6 +452,7 @@ def test_queued_job_runs_when_server_starts(tmp_path, monkeypatch):
 
 
 def test_interrupted_research_job_auto_resumes_on_restart(client):
+    """有阶段检查点且无未知操作的 interrupted 任务应自动续跑。"""
     conn, ws, server, _ = client
     job_id, job_dir = _interrupt_research_job(conn, server)
     second = make_server(workspaces=ws, port=0)
@@ -374,6 +482,7 @@ def test_interrupted_research_job_auto_resumes_on_restart(client):
 
 
 def test_interrupted_research_job_with_unknown_operation_stays_manual(client):
+    """存在 unknown 外部操作的任务应转 failed 并留给人工核实。"""
     conn, ws, server, _ = client
     job_id, job_dir = _interrupt_research_job(conn, server, unknown_operation=True)
     second = make_server(workspaces=ws, port=0)
@@ -395,6 +504,7 @@ def test_interrupted_research_job_with_unknown_operation_stays_manual(client):
 
 
 def test_manual_resume_rejected_while_worker_owns_job(client):
+    """其他 worker 持有未过期租约时手动恢复应返回 409。"""
     conn, ws, server, _ = client
     job_id = _submit_research(conn)
     _wait_job(conn, job_id,

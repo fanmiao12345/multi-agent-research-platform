@@ -7,7 +7,15 @@ from pathlib import Path
 
 
 def inspect_resume_state(job_dir: str | Path, *, state_db=None) -> dict:
-    """返回可复用资产和禁止自动重放的未知操作清单。"""
+    """返回可复用资产和禁止自动重放的未知操作清单。
+
+    只认 ``sources.json`` 中 ok/partial 且有文件名的来源、stage_*.json 文件名
+    和编排记录中 accepted/draft/unable 的子结果。任意 JSON 损坏会降级为空或
+    错误标记，不让单个展示文件阻断恢复；未知外部操作必须保留为阻断条件。
+
+    ``state_db`` 可选，因为纯文件诊断可在测试中不打开数据库。该函数只读磁盘，
+    不修改任务、来源或账本。
+    """
     job = Path(job_dir)
     reusable_sources = []
     sources_path = job / "sources.json"
@@ -56,7 +64,7 @@ def inspect_resume_state(job_dir: str | Path, *, state_db=None) -> dict:
         try:
             rows = state_db.read(
                 "SELECT op_key, action, status, error_type FROM operations"
-                " WHERE job_id=? AND status='unknown' ORDER BY created_at",
+                " WHERE job_id=? AND status IN ('unknown','running','pending') ORDER BY created_at",
                 (job.name,))
             unknown_operations = [dict(row) for row in rows]
         except Exception:

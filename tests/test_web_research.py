@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""D3-02/03：候选元数据、去重/限额/失败继续、正文来源接线。"""
+"""D3-02/03：候选元数据、去重/限额/失败继续，以及正文来源接线。
+
+搜索摘要只用于候选元数据，真实正文必须重新抓取；已知 URL 去重、模式闸门、
+搜索失败降级都要在任务记录中保持诚实。
+"""
 import json
 
 import pytest
@@ -10,8 +14,11 @@ from tests._s4_pipeline_brain import S4Brain
 
 
 class _R:
+    """搜索候选结果的最小 duck-typing 桩。"""
+
     def __init__(self, url, title="标题", snippet="摘要", rank=0,
                  published_date="", date_source="unavailable", mock=False):
+        """保存测试候选的所有元数据字段。"""
         self.url = url
         self.title = title
         self.snippet = snippet
@@ -22,19 +29,24 @@ class _R:
 
 
 class _PlanLLM:
+    """固定返回查询规划 JSON 的桩模型。"""
+
     model_name = "stub"
     run_mode = "mock"
 
     def __init__(self, queries):
+        """保存查询并预编码为模型回复。"""
         self._q = json.dumps({"queries": queries}, ensure_ascii=False)
 
     def chat(self, messages, tools=None):
+        """返回预置查询规划。"""
         class _R:
             content = self._q
         return _R()
 
 
 def test_auto_search_candidates_keep_metadata_dedupe_and_fail_soft():
+    """验证多查询候选保留元数据、URL 去重且单查询失败继续。"""
     from src.application.web_research import auto_search_candidates
 
     seen_queries = []
@@ -42,7 +54,7 @@ def test_auto_search_candidates_keep_metadata_dedupe_and_fail_soft():
     def fake_search(provider, query, max_results=8):
         seen_queries.append(query)
         if query.startswith("坏查询"):
-            raise RuntimeError("被拦截")
+            raise RuntimeError("SYNTHETIC_PROVIDER_ERROR_BODY")
         if query.startswith("远程办公"):
             return [
                 _R("https://a.example/1#part", title="远程办公与团队协作：实证研究",
@@ -75,7 +87,8 @@ def test_auto_search_candidates_keep_metadata_dedupe_and_fail_soft():
     assert candidates[0]["snippet"] == "远程办公对团队协作的影响（摘要）"
     assert candidates[0]["published_date"] == "2026-01-02"
     assert candidates[0]["date_source"] == "snippet"
-    assert len(records) == 3 and records[1]["error"] != ""
+    assert len(records) == 3 and records[1]["error"] == "搜索请求失败"
+    assert calls[1]["error"] == records[1]["error"]
     assert calls[0]["urls"] == ["https://a.example/1", "https://a.example/2"]
 
     # 已知 URL（含片段）不重复抓；候选数上限仍生效
@@ -90,6 +103,7 @@ def test_auto_search_candidates_keep_metadata_dedupe_and_fail_soft():
 
 
 def test_auto_search_mode_gate():
+    """验证 Mock 模式不能调用真实搜索 provider。"""
     from src.application.web_research import auto_search_candidates
     with pytest.raises(RealSearchInMockMode):
         auto_search_candidates("主题", provider="bing_scrape", run_mode="mock",
@@ -97,6 +111,7 @@ def test_auto_search_mode_gate():
 
 
 def test_candidates_to_sources_keep_snippet_out_of_body_and_dedupe(tmp_path, monkeypatch):
+    """验证搜索摘要不冒充正文，抓取失败与重复来源正确分类。"""
     from src.application.web_research import auto_search_candidates
     from src.application import imports as import_module
     from src.harness.ingest.fetcher import FetchResult
@@ -162,6 +177,7 @@ def test_research_app_wires_web_search_failure_honestly(tmp_path):
 
 
 def test_research_app_passes_search_max_results(tmp_path, monkeypatch):
+    """验证 settings 中的搜索条数上限传入 web research 规划。"""
     from config.settings import Settings
     from src.application import web_research
     from src.application.research import ResearchApplication

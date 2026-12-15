@@ -362,8 +362,7 @@ def model_review(llm, goal: str, report: str, evidence_index: str,
         if data is not None:
             break
     if not data:
-        raise StageError("review", "审校输出不是合法 JSON 对象"
-                         + (f"；原始回复片段：{raw[:200]}" if raw else ""))
+        raise StageError("review", "审校输出不是合法 JSON 对象")
     for raw_issue in data.get("issues") or []:
         if not isinstance(raw_issue, dict):
             continue
@@ -385,6 +384,7 @@ def model_review(llm, goal: str, report: str, evidence_index: str,
 
 
 def _heading_in_report(report: str, heading: str) -> bool:
+    """章节匹配的兼容入口，语义等同于 section_in_report。"""
     return section_in_report(report, heading)
 
 
@@ -411,6 +411,7 @@ def _section_body(report: str, heading: str) -> str:
 
 
 def format_issues(issues: list[ReviewIssue], limit: int = 40) -> str:
+    """把问题按严重度/代码渲染给修订提示，超出上限时显式注明省略数量。"""
     lines = [f"[{i.severity}:{i.code}] {i.message}" for i in issues[:limit]]
     if len(issues) > limit:
         lines.append(f"…另有 {len(issues) - limit} 条问题略")

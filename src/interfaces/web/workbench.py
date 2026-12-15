@@ -10,17 +10,35 @@ REST API，并托管内嵌单页前端 INDEX_HTML（hash 路由五视图：#/hom
 
 启动：python -m src.interfaces.web.workbench [--port 8765]
 页面：http://127.0.0.1:8765/
+
+架构位置：
+- 上游是浏览器中的单页界面，以及命令行启动器；
+- 下游是 ``ResearchApplication``、研究链、队列、来源/产物存储和模型诊断；
+- 本模块负责本地 HTTP 边界、任务生命周期展示和少量视图适配，不实现
+  研究推理，也不直接拼接模型上下文。
+
+关键不变式：
+1. 服务默认只绑定 ``127.0.0.1``，写接口还校验回环 Host；
+2. 所有文件读取都先校验 job/artifact/source ID，再经受控路径解析；
+3. API Key 只用于后端请求，响应和页面不得回显密钥；
+4. 任务执行状态以 SQLite 队列和磁盘检查点为准，浏览器轮询只读取事实；
+5. 自动恢复只处理可证明安全的任务，未知外部副作用必须留给人工判断。
+
+``INDEX_HTML`` 是一个完整的内嵌前端源码字符串。修改 Python 注释时必须
+区分字符串内外：本任务只允许在字符串外增加注释，字符串内容逐字保持不变。
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,7 +59,37 @@ REAL_EVAL_REPORT = PROJECT_ROOT / "eval" / "reports" / "benchmark_real_report.js
 
 _JOB_ID = re.compile(r"^job_[0-9a-f]{32}$")
 _ITEM_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-_WORKER_OWNER = "web-worker"
+_WORKER_LEASE_SECONDS = 600
+_WORKER_HEARTBEAT_SECONDS = 60
+
+
+@contextmanager
+def _exclusive_job_writer(path, still_owned):
+    """Serialize Web writers even when a running worker loses its SQLite lease."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import msvcrt
+
+        def acquire(handle):
+            msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        def acquire(handle):
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    with path.open("a+b") as lock:
+        while still_owned():
+            try:
+                acquire(lock.fileno())
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                time.sleep(0.1)
+            else:
+                yield still_owned()
+                return
+        yield False
 _MAX_POST_BYTES = 1024 * 1024   # S5-09：请求体上限
 _MAX_DRAIN_BYTES = 16 * 1024 * 1024  # O-07：拒绝路径最多排空的请求体字节数
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -52,14 +100,55 @@ _PRESCHEDULE_NAMES = {"orchestration.json", "request.json", "ledger.json",
 
 
 def _load(path: Path) -> dict | list | None:
+    """读取 JSON 展示文件，任何解析/IO 错误都降级为 ``None``。
+
+    工作台的后台查询要让页面保持可用，因此列表、元数据和过程记录采用
+    “缺失即空视图”的策略。需要强一致性的任务写入不能调用这个辅助函数。
+    """
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
 
 
+def _context_diagnostics(data) -> dict:
+    def objects(value):
+        return (item for item in value if isinstance(item, dict)) if isinstance(value, list) else ()
+
+    def names(value):
+        return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+    data = data if isinstance(data, dict) else {}
+    rounds = []
+    for record in objects(data.get("records")):
+        if type(record.get("round")) is not int:
+            continue
+        stats = record.get("stats")
+        stats = stats if isinstance(stats, dict) else {}
+        skill = record.get("skill")
+        rounds.append({"round": record["round"], "skill": skill if isinstance(skill, str) else None,
+                       "memory_count": len(names(record.get("memory_ids"))),
+                       "knowledge": names(record.get("knowledge")),
+                       "stats": {key: stats[key] for key in (
+                           "total_estimated", "tool_schema_estimated", "dropped_history_messages",
+                           "summary_included") if type(stats.get(key)) is int}})
+    skill = data.get("skill")
+    candidates = skill.get("candidates") if isinstance(skill, dict) else None
+    return {"rounds": rounds, "skill_candidates": [item["name"] for item in objects(candidates)
+                                                 if isinstance(item.get("name"), str)]}
+
+
 def _revision_payload(workspaces: Path, job_id: str, instruction: str) -> dict:
-    """构造改稿队列负载：原稿=最新 report 产物全文，资料=原任务来源全文。"""
+    """构造改稿队列负载：原稿=最新 report 产物全文，资料=原任务来源全文。
+
+    ``report`` 优先于 ``analysis``；同类产物取最高版本。只有状态为
+    ``ok``/``partial`` 且仍有存档全文的来源会进入新请求，避免把失败来源
+    当成有效证据。读取任务快照时保留原模型、预算和模式，使改稿与首次运行
+    保持可比。
+
+    返回可直接提交到队列的 payload。任务不存在、来源不可用、没有交付原稿
+    或产物损坏时抛 ``ValueError``，供 HTTP 层映射为 409。
+    """
     from src.harness.storage.sources import SourceStore
     from src.harness.storage.artifacts import ArtifactStore
     job_dir = workspaces / "jobs" / job_id
@@ -104,17 +193,40 @@ def _revision_payload(workspaces: Path, job_id: str, instruction: str) -> dict:
 
 
 def _host_ok(host_header: str) -> bool:
-    """S5-09：写接口只接受本机回环 Host。"""
+    """S5-09：写接口只接受本机回环 Host。
+
+    解析只用于本地单用户防护，不尝试替代反向代理认证。IPv6 Host 的方括号
+    需要先去掉再与 ``::1`` 比较；端口不属于信任判断的一部分。
+    """
     host = (host_header or "").strip().lower()
     hostname = host.split(":", 1)[0].strip("[]") if ":" in host else host
     return hostname in _ALLOWED_HOSTS
 
 
 class WorkbenchState:
-    """跨请求共享：workspaces 根 + 启动中的 run 线程表 + S4 队列（S5 研究任务）。"""
+    """跨 HTTP 请求共享的工作台状态。
+
+    生命周期从 ``make_server`` 创建绑定 Handler 开始，到
+    ``server_close`` 停止后台 worker 为止。对象同时持有：
+    - ``workspaces``：运行目录和任务产物的根；
+    - ``running`` / ``pending``：内存中的线程与 HITL 审批映射；
+    - SQLite ``state_db``：跨进程任务队列和待输入状态；
+    - 常驻 worker：领取研究任务并维护租约。
+
+    ``running``、``pending`` 的复合读写由 ``lock`` 保护；数据库写入则依赖
+    ``StateDb`` 自己的事务/锁。单实例假定意味着内存审批在进程重启后不恢复，
+    这是有意的安全边界。
+    """
 
     def __init__(self, workspaces: Path, tool_registry=None, approval_timeout: float = 300,
                  settings=None, state_db=None):
+        """初始化共享状态，并复用或创建本地 SQLite 状态库。
+
+        ``tool_registry`` 与 ``settings`` 由测试或服务启动器注入；未注入时在
+        实际请求路径读取默认配置。``approval_timeout`` 是 HITL 等待秒数，
+        超时按拒绝处理。初始化会创建 workspaces 和 state.sqlite，但不在这里
+        启动后台线程；服务完全就绪后由 ``start_background`` 负责恢复扫描。
+        """
         self.workspaces = workspaces
         self.running: dict[str, threading.Thread] = {}
         self.pending: dict[str, dict] = {}
@@ -136,6 +248,11 @@ class WorkbenchState:
         self._worker_thread: threading.Thread | None = None
 
     def _ensure_worker(self):
+        """幂等确保只有一个队列 worker 在运行。
+
+        调用方可能来自服务启动、提交任务或补充输入并发触发，因此线程创建
+        放在锁内。旧线程已退出时会清理停止事件并重新拉起 daemon 线程。
+        """
         with self.lock:
             if self._worker_thread is None or not self._worker_thread.is_alive():
                 self._worker_stop.clear()
@@ -144,10 +261,17 @@ class WorkbenchState:
                 self._worker_thread.start()
 
     def stop_worker(self):
+        """设置停止信号，让后台循环在处理完当前领取检查后退出。"""
         self._worker_stop.set()
 
     # ---- 模型接入（前端保存到项目内本地配置，Key 不回显） ------------------
     def model_config_view(self) -> dict:
+        """返回可安全展示的模型配置摘要，不包含任何 API Key。
+
+        值以当前 ``self.settings`` 为准，并说明是来自本地配置还是环境；
+        ``ready`` 与 ``errors`` 来自统一诊断器。该 GET 视图故意不返回 Key，
+        只给页面一个布尔值判断是否已经配置。
+        """
         settings = self.settings or load_settings()
         provider = canonical_provider(settings.model_provider)
         mode = "mock" if settings.is_mock else "real"
@@ -169,6 +293,13 @@ class WorkbenchState:
         }
 
     def fetch_model_list(self, body: dict) -> dict:
+        """按请求中的厂商配置获取模型列表。
+
+        用户未重新输入 Key 时，可以复用同一厂商已保存的本地 Key，或当前
+        settings 中同厂商的 Key；不同厂商之间的 Key 不复用。未知厂商、
+        非法 URL 和缺 Key 抛 ``ValueError``，网络失败则由 provider 层处理并
+        返回其受控结果。
+        """
         provider = canonical_provider(str(body.get("provider") or ""))
         meta = get_provider(provider)
         if meta is None:
@@ -193,6 +324,15 @@ class WorkbenchState:
         return fetch_models(provider, base_url, key)
 
     def apply_model_config(self, body: dict) -> dict:
+        """校验、持久化并立即启用前端提交的模型配置。
+
+        新 Key 仅在用户明确输入或本地文件已有同厂商 Key 时写盘，环境中的
+        Key 不会被复制成明文本地配置。保存后替换当前进程的 settings，新任务
+        使用新配置，已经运行的任务保留启动时快照。
+
+        返回与前端一致的脱敏视图；该响应不包含 Key。校验失败抛
+        ``ValueError``，由 HTTP 层转换成 400。
+        """
         provider = canonical_provider(str(body.get("provider") or ""))
         meta = get_provider(provider)
         if meta is None:
@@ -254,72 +394,122 @@ class WorkbenchState:
 
     # ---- S5 研究任务执行器（S4-03 接线：submit→claim→run→release） ----------
     def _worker_loop(self):
+        """常驻领取研究任务并隔离单个任务的收尾失败。
+
+        每轮以 600 秒租约领取一条记录，空闲时短暂休眠。领取或执行异常都会
+        尽力把任务释放为 failed，防止 worker 自身崩溃后任务永久停在
+        running；未知异常只公开类型和固定摘要。
+        """
         while not self._worker_stop.is_set():
             try:
-                claims = self.queue.claim(_WORKER_OWNER, lease_seconds=600, limit=1)
+                claims = self.queue.claim("web-worker-" + uuid.uuid4().hex,
+                                          lease_seconds=_WORKER_LEASE_SECONDS, limit=1)
             except Exception:
                 claims = []
             if not claims:
                 time.sleep(0.25)
                 continue
             claim = claims[0]
-            try:
-                if claim.cancel_requested:
-                    self.queue.release(_WORKER_OWNER, claim.job_id, to="cancelled",
-                                       message="任务在启动前已被取消")
-                    continue
-                self._execute_claim(claim)
-            except Exception as e:  # noqa: BLE001 —— 执行失败要收尾而不是卡住
+            self._run_claim(claim)
+
+    def _run_claim(self, claim) -> None:
+        done = threading.Event()
+
+        def renew_lease():
+            while not done.wait(_WORKER_HEARTBEAT_SECONDS):
                 try:
-                    self.queue.release(_WORKER_OWNER, claim.job_id, to="failed",
-                                       error=type(e).__name__,
-                                       message=str(e)[:300])
+                    if not self.queue.heartbeat(claim.lease_owner, claim.job_id,
+                                                lease_seconds=_WORKER_LEASE_SECONDS):
+                        return
                 except Exception:
-                    pass
+                    continue
+
+        heartbeat = threading.Thread(target=renew_lease, name="s5-heartbeat", daemon=True)
+        heartbeat.start()
+        try:
+            if claim.cancel_requested:
+                self.queue.release(claim.lease_owner, claim.job_id, to="cancelled",
+                                   message="任务在启动前已被取消")
+            else:
+                path = self.workspaces / ".job_locks" / (claim.job_id + ".lock")
+
+                def still_owned():
+                    row = self.queue.get(claim.job_id) or {}
+                    return (row.get("lease_owner") == claim.lease_owner
+                            and row.get("lease_expires", 0) >= self.state_db.now())
+
+                with _exclusive_job_writer(path, still_owned) as acquired:
+                    if acquired:
+                        self._execute_claim(claim)
+        except Exception as exc:
+            try:
+                self.queue.release(claim.lease_owner, claim.job_id, to="failed",
+                                   error=type(exc).__name__, message="研究任务执行失败")
+            except Exception:
+                pass
+        finally:
+            done.set()
+            heartbeat.join()
 
     def _execute_claim(self, claim) -> None:
+        """执行一条已领取的队列记录，并按结果释放为终态/暂停态。
+
+        ``fresh`` 创建新的研究应用；``resume`` 从阶段检查点继续；
+        ``completed`` 和 ``blocked`` 只做状态收敛。取消标记在模型初始化前
+        和运行过程中都会被检查。模型模式必须与请求模式一致，防止真实请求
+        悄悄回退成 Mock 或反过来产生非预期费用。
+
+        本方法拥有队列租约，所有正常/异常分支都必须调用 ``release`` 或重新
+        排队，否则任务要等租约过期。阶段 hook 只更新展示阶段；业务检查点由
+        研究链自己持久化。
+        """
         from src.application.request import TaskRequest
         from src.application.research import ResearchApplication, resume_research_job
         from src.harness.models import factory
         payload = json.loads(claim.request_json or "{}")
         request = TaskRequest.from_payload(payload)
+        owner = claim.lease_owner
         if request.flow != "research":
-            self.queue.release(_WORKER_OWNER, claim.job_id, to="failed",
+            self.queue.release(owner, claim.job_id, to="failed",
                                message="队列只接受 research 流程")
             return
         # 审批状态不跨进程保留：重启前在等待审批的任务不能借恢复流程绕过人工确认。
         if claim.previous_status == "waiting_human":
             self.queue.release(
-                _WORKER_OWNER, claim.job_id, to="failed", stage="finished",
+                owner, claim.job_id, to="failed", stage="finished",
                 error="approval_not_persistent",
                 message="任务在重启前等待审批；审批状态不跨进程保留，请人工重新发起")
             return
         llm = factory.build_adapter(request.profile, self.settings, mode=request.mode)
         if getattr(llm, "run_mode", None) != request.mode:
-            self.queue.release(_WORKER_OWNER, claim.job_id, to="failed",
+            self.queue.release(owner, claim.job_id, to="failed",
                                message="模型配置与请求模式不一致")
             return
 
         def should_stop():
+            """读取队列最新取消标记，供研究链在阶段边界主动停止。"""
             row = self.queue.get(claim.job_id) or {}
-            return bool(row.get("cancel_requested"))
+            return (row.get("lease_owner") != owner
+                    or row.get("lease_expires", 0) < self.state_db.now()
+                    or bool(row.get("cancel_requested")))
 
         def stage_hook(stage, status, artifact_ids, message):
+            """把阶段状态同步到队列行，失败只影响展示、不阻断研究主流程。"""
             try:
-                with self.state_db.write_tx() as conn:
-                    conn.execute("UPDATE jobs SET stage=? WHERE job_id=?",
-                                 (f"{stage}:{status}", claim.job_id))
+                self.queue.update_claim_stage(owner, claim.job_id, f"{stage}:{status}")
             except Exception:  # noqa: BLE001
                 pass
 
         job_dir = self.workspaces / "jobs" / claim.job_id
         action, reason = self._resume_decision(job_dir)
+        if action == "fresh" and claim.stage == "recovery_queued":
+            action, reason = "blocked", "恢复检查点不可用，拒绝从头执行"
         if action == "completed":
-            self.queue.release(_WORKER_OWNER, claim.job_id, to="completed",
+            self.queue.release(owner, claim.job_id, to="completed",
                                stage="finished", message=reason)
             return
         if action == "blocked":
-            self.queue.release(_WORKER_OWNER, claim.job_id, to="failed",
+            self.queue.release(owner, claim.job_id, to="failed",
                                stage="finished", error="resume_blocked",
                                message=reason)
             return
@@ -329,16 +519,28 @@ class WorkbenchState:
                 llm=llm, settings=self.settings, state_db=self.state_db,
                 stage_hook=stage_hook, should_stop=should_stop)
         else:
-            app = ResearchApplication(request, settings=self.settings,
-                                      workspace_root=self.workspaces, llm=llm)
-            result = app.run(job_id=claim.job_id, stage_hook=stage_hook,
-                             should_stop=should_stop)
+            plan, meta, caps = self._research_plan(request)
+            if plan.mode == "fixed":
+                app = ResearchApplication(request, settings=self.settings,
+                                          workspace_root=self.workspaces, llm=llm)
+                result = app.run(job_id=claim.job_id, stage_hook=stage_hook,
+                                 should_stop=should_stop)
+            else:
+                from src.application.orchestration import OrchestrationExecutor
+                executor = OrchestrationExecutor(workspace_root=self.workspaces,
+                                                 settings=self.settings, llm=llm)
+                stage_hook("orchestration", "executing", [], "")
+                record = executor.execute_plan(request, plan, budget_caps=caps, plan_meta=meta,
+                                               root_job_id=claim.job_id, should_stop=should_stop)
+                from types import SimpleNamespace
+                result = SimpleNamespace(termination_reason=record.get("termination_reason"),
+                                         message=record.get("message") or "")
         mapping = {"success": "completed", "incomplete": "partial",
                    "unable": "partial",
                    "budget_exceeded": "cancelled", "cancelled": "cancelled",
                    "error": "failed"}
         target = mapping.get(getattr(result, "termination_reason", ""), "failed")
-        self.queue.release(_WORKER_OWNER, claim.job_id, to=target,
+        self.queue.release(owner, claim.job_id, to=target,
                            stage="finished",
                            message=getattr(result, "message", "")[:300])
 
@@ -364,6 +566,12 @@ class WorkbenchState:
         state = inspect_resume_state(job_dir, state_db=self.state_db)
         if state.get("unknown_operations"):
             return "blocked", "存在结果未知的外部操作，需人工核实后再恢复"
+        orchestration = _load(job_dir / "orchestration.json") or {}
+        if ((job_dir / "source_library.json").exists()
+                or (isinstance(orchestration, dict)
+                    and orchestration.get("mode_requested") in
+                    ("fanout", "manager_worker", "debate", "dynamic_team"))):
+            return "blocked", "多智能体编排任务暂不支持自动恢复，需人工处理"
         if has_checkpoint:
             if not (job_dir / "sources.json").exists():
                 return "blocked", "存在阶段检查点但缺少 sources.json，需人工处理"
@@ -376,7 +584,24 @@ class WorkbenchState:
             return "blocked", "任务目录已有执行产物但无阶段检查点，需人工处理"
         return "fresh", ""
 
+    def _research_plan(self, request, understanding=None):
+        from src.application.orchestration import OrchestrationScheduler, caps_of
+        from src.harness.planning.understanding import understand_task
+
+        if understanding is None:
+            understanding = understand_task(
+                request, network_available=bool(getattr(self.settings, "search_provider", "")))
+        caps = caps_of(request)
+        plan, meta = OrchestrationScheduler().plan_request(request, budget_caps=caps,
+                                                           understanding=understanding)
+        return plan, meta, caps
+
     def list_runs(self) -> list[dict]:
+        """扫描 workspaces 下带 ``run.json`` 的历史 Run。
+
+        结果按目录名倒序近似最近运行，并从 ``trace.jsonl`` 补充事件计数。
+        该视图是只读兼容路径，不读取大体积正文；不存在的根目录返回空列表。
+        """
         out = []
         if self.workspaces.is_dir():
             for d in sorted(self.workspaces.iterdir(), reverse=True):
@@ -389,6 +614,16 @@ class WorkbenchState:
         return out
 
     def start_run(self, payload: dict) -> dict:
+        """校验请求并启动研究队列任务或通用 Agent 后台线程。
+
+        研究流程先执行任务理解：缺关键输入时持久化问题并挂起为
+        ``waiting_input``，避免常驻 worker 抢跑；仅看计划时直接返回调度方案；
+        其余任务进入 SQLite 队列。通用 Agent 仍使用线程直跑，并通过 Runtime
+        事件回传准确 ``run_id``。
+
+        返回状态摘要，不返回资料正文或密钥。后台运行异常由应用 Runtime 落盘；
+        如果 10 秒内连 run_id 都无法取得，则向 HTTP 调用方报告启动失败。
+        """
         from src.application.request import TaskRequest
         from src.harness.planning.understanding import (persist_input_request,
                                                         understand_task)
@@ -397,32 +632,30 @@ class WorkbenchState:
         if request.flow == "research":
             understanding = understand_task(
                 request, network_available=bool(getattr(self.settings, "search_provider", "")))
+            if plan_only:
+                plan, meta, _ = self._research_plan(request, understanding)
+                return {"status": "planned", "plan": plan.as_dict(), "meta": meta,
+                        "task": request.task, "understanding": understanding.to_dict()}
             if understanding.needs_input:
                 job_id = self.queue.submit(kind="research", request=payload,
-                                           stage="waiting_input")
+                                           stage="waiting_input", waiting_input=True)
                 job_dir = self.workspaces / "jobs" / job_id
-                persist_input_request(job_dir, understanding)
-                self.pending_inputs.create(
-                    job_id=job_id, questions=understanding.questions,
-                    target=request.task, params=payload,
-                    budget={"max_calls": request.max_calls,
-                            "max_cost": request.max_cost,
-                            "max_seconds": request.max_seconds},
-                    plan_version=1)
-                # D8-04：挂起为 waiting_input，否则已在常驻的 worker 会抢先执行缺条件的任务
-                self.queue.hold_for_input(job_id)
+                try:
+                    persist_input_request(job_dir, understanding)
+                    self.pending_inputs.create(
+                        job_id=job_id, questions=understanding.questions,
+                        target=request.task, params=payload,
+                        budget={"max_calls": request.max_calls,
+                                "max_cost": request.max_cost,
+                                "max_seconds": request.max_seconds},
+                        plan_version=1)
+                except Exception:
+                    self.queue.request_cancel(job_id)
+                    raise RuntimeError("无法创建待补充任务") from None
                 self.queue.update_progress(job_id, stage="waiting_input",
                                            message="waiting_input")
                 return {"status": "waiting_input", "job_id": job_id,
                         "task": request.task, "understanding": understanding.to_dict()}
-            if plan_only:
-                from src.application.orchestration import (OrchestrationScheduler,
-                                                           caps_of)
-                plan, meta = OrchestrationScheduler(None).plan(
-                    request.task, required_sections=request.required_sections,
-                    budget_caps=caps_of(request), understanding=understanding)
-                return {"status": "planned", "plan": plan.as_dict(), "meta": meta,
-                        "task": request.task}
             job_id = self.queue.submit(kind="research", request=payload,
                                        stage="queued")
             self._ensure_worker()
@@ -438,6 +671,7 @@ class WorkbenchState:
         started = threading.Event()
 
         def on_event(event):
+            """把 Runtime 的 run_start 映射成浏览器可轮询的 run_id。"""
             if event["type"] == "run_start":
                 holder["run_id"] = event["run_id"]
                 with self.lock:
@@ -445,6 +679,7 @@ class WorkbenchState:
                 started.set()
 
         def worker():
+            """在后台执行通用 Agent，并确保线程表在结束或异常时清理。"""
             try:
                 application.run(on_event=on_event,
                                  approval_handler=lambda spec, args: self.wait_for_approval(
@@ -464,33 +699,64 @@ class WorkbenchState:
         return {"status": "ok", "task": task, "run_id": holder["run_id"]}
 
     def wait_for_approval(self, run_id: str, spec, arguments: dict) -> bool:
-        request = {"request_id": uuid.uuid4().hex, "name": spec.name,
+        """阻塞当前运行线程，等待页面批准或拒绝一次工具调用。
+
+        每个 run 只维护一个待审批请求；等待超时按拒绝处理。请求对象含
+        ``threading.Event``，决策由 HTTP 线程写入并唤醒。清理放在两层
+        ``finally`` 中，保证超时、异常和正常返回都不会遗留审批。
+        """
+        from src.harness.state.approvals import ApprovalStore
+
+        store = ApprovalStore(self.state_db, run_id)
+        approval = store.create(spec.name, arguments, scope="web_tool",
+                                ttl_seconds=self.approval_timeout)
+        request = {"request_id": approval["approval_id"], "name": spec.name,
                    "arguments": arguments, "action": None, "event": threading.Event()}
         with self.lock:
             self.pending[run_id] = request
         try:
-            request["event"].wait(self.approval_timeout)
+            signalled = request["event"].wait(self.approval_timeout)
             with self.lock:
                 self.pending.pop(run_id, None)
-                return request["action"] == "approve"
+                if not signalled or request["action"] != "approve":
+                    return False
+                granted = store.valid_for(spec.name, arguments, scope="web_tool")
+                return granted is not None and granted["approval_id"] == request["request_id"]
         finally:
             with self.lock:
                 self.pending.pop(run_id, None)
+                store.invalidate_for(spec.name)
 
     def approval_view(self, run_id: str) -> dict:
+        """返回尚未决策的 HITL 请求，不暴露线程 Event 等内部对象。"""
+        from src.harness.tools.result_processor import redact_tool_payload
+
         with self.lock:
             request = self.pending.get(run_id)
             if request is None or request["action"] is not None:
                 return {"pending": None}
-            return {"pending": {k: request[k] for k in ("request_id", "name", "arguments")}}
+            return {"pending": {"request_id": request["request_id"], "name": request["name"],
+                                "arguments": redact_tool_payload(request["arguments"])}}
 
     def decide(self, run_id: str, request_id: str, action: str) -> None:
+        """记录一次审批并唤醒运行线程。
+
+        ``request_id`` 必须与当前待审批项匹配，防止过期页面误批准后来出现的
+        调用。决策先原子写入 run 目录，再设置内存事件；重复或过期决策抛
+        ``LookupError``。
+        """
         if action not in ("approve", "reject"):
             raise ValueError("action 必须为 approve 或 reject")
+        from src.harness.state.approvals import ApprovalError, ApprovalStore
+
         with self.lock:
             request = self.pending.get(run_id)
             if request is None or request["request_id"] != request_id or request["action"] is not None:
                 raise LookupError("没有匹配的待审批调用，决策可能已提交或已过期")
+            try:
+                ApprovalStore(self.state_db, run_id).decide(request_id, action)
+            except ApprovalError as exc:
+                raise LookupError(str(exc)) from exc
             path = self.workspaces / run_id / "hitl_decision.json"
             write_json(path, {"request_id": request_id, "action": action, "name": request["name"]})
             request["action"] = action
@@ -498,6 +764,7 @@ class WorkbenchState:
 
     @staticmethod
     def _line_count(path: Path) -> int:
+        """统计 UTF-8 文本行数，无法读取时用 0 保持列表可用。"""
         try:
             return sum(1 for _ in path.open(encoding="utf-8"))
         except Exception:
@@ -505,6 +772,13 @@ class WorkbenchState:
 
 
 class Handler(BaseHTTPRequestHandler):
+    """工作台的请求适配器。
+
+    ``state`` 是类级共享对象，``make_server`` 会创建子类并绑定一套独立的
+    WorkbenchState，从而让测试使用临时 workspace，也避免不同服务实例共享
+    队列。Handler 只负责鉴权/限流、路由、序列化和异常到 HTTP 状态的映射。
+    """
+
     state: WorkbenchState = WorkbenchState(DEFAULT_WORKSPACES)
 
     # ---- helpers ----
@@ -538,6 +812,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, code: int, payload, content_type="application/json; charset=utf-8",
               extra_headers: dict | None = None):
+        """发送带准确 Content-Length 的响应。
+
+        JSON 响应统一 UTF-8 且不转义中文；``text/*`` 直接编码原文字节，
+        二进制下载必须先传入 bytes。附加响应头用于附件名、nosniff 等安全/
+        下载语义，不会改变应用层载荷。
+        """
         if isinstance(payload, bytes):
             body = payload
         elif content_type.startswith("text/"):
@@ -554,6 +834,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _body(self) -> dict:
+        """读取并解析 JSON 请求体；空体或损坏 JSON 返回空对象。
+
+        读取后设置 ``_body_consumed``，供拒绝路径决定是否还需要排空。调用前
+        ``do_POST`` 已限制 Content-Length，因此这里不会无限读取。
+        """
         self._body_consumed = True
         length = int(self.headers.get("Content-Length") or 0)
         if not length:
@@ -564,6 +849,7 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def _run_dir(self, run_id: str) -> Path | None:
+        """只返回真实存在且含 ``run.json`` 的 run 目录。"""
         if not self.state.workspaces.is_dir():
             return None
         for d in self.state.workspaces.iterdir():
@@ -615,34 +901,33 @@ class Handler(BaseHTTPRequestHandler):
                                         else "任务尚未开始执行（等待执行器创建任务目录）"})
 
     def _resume_job(self, job_id: str):
-        """S5-02 恢复：对存在阶段产物/检查点的研究任务排队式恢复（后台线程）。"""
+        """手动恢复与自动恢复共用队列、租约和检查点校验。"""
+        from src.harness.state.db import StateDbError
+
         if not _JOB_ID.fullmatch(job_id or ""):
             return self._send(404, {"error": "job 不存在或 id 格式无效"})
         directory = self.state.workspaces / "jobs" / job_id
         if not directory.is_dir():
             return self._send(404, {"error": "job 不存在"})
-        job_file = _load(directory / "job.json") or {}
-        if not isinstance(job_file, dict):
-            job_file = {}
-        pipeline = job_file.get("pipeline") or {}
-        if not isinstance(pipeline, dict):
-            pipeline = {}
-        if pipeline.get("draft_level") == "accepted":
-            return self._send(409, {"error": "任务已完成验收，无需恢复"})
         row = self.state.queue.get(job_id) or {}
-        if row.get("status") == "running":
+        if row.get("status") in ("running", "queued", "waiting_human", "cancel_requested"):
             return self._send(409, {"error": "任务正在运行或恢复中"})
-        if not (directory / "stage_draft.json").exists() \
-                and not (directory / "evidence.json").exists():
-            return self._send(409, {"error": "没有可恢复的阶段产物；请重新提交任务"})
-        with self.state.lock:
-            if "resume:" + job_id in self.state.running:
-                return self._send(409, {"error": "该任务正在恢复中"})
-            worker = threading.Thread(
-                target=self._resume_worker, args=(job_id,),
-                name="resume-" + job_id, daemon=True)
-            self.state.running["resume:" + job_id] = worker
-            worker.start()
+        action, reason = self.state._resume_decision(directory)
+        if action != "resume":
+            return self._send(409, {"error": reason or "没有可恢复的阶段产物；请重新提交任务"})
+        if row:
+            if not self.state.queue.enqueue_recovery(job_id):
+                return self._send(409, {"error": "任务当前不能重新入队"})
+        else:
+            snapshot = _load(directory / "request.json")
+            if not isinstance(snapshot, dict) or snapshot.get("flow") != "research" or not snapshot.get("task"):
+                return self._send(409, {"error": "缺少有效的研究任务请求快照"})
+            try:
+                self.state.queue.submit(job_id=job_id, kind="research", request=snapshot,
+                                        stage="recovery_queued")
+            except StateDbError:
+                return self._send(409, {"error": "任务已在队列中"})
+        self.state._ensure_worker()
         return self._send(202, {"status": "resuming", "job_id": job_id})
 
     def _revise_job(self, job_id: str, instruction: str):
@@ -659,17 +944,6 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(202, {"status": "queued", "job_id": new_job_id,
                                 "revises_job": job_id})
 
-    def _resume_worker(self, job_id: str) -> None:
-        from src.application.research import resume_research_job
-        try:
-            resume_research_job(workspace_root=self.state.workspaces, job_id=job_id,
-                                settings=self.state.settings)
-        except Exception:  # noqa: BLE001 —— 失败落在 job.json/pipeline 里可查
-            pass
-        finally:
-            with self.state.lock:
-                self.state.running.pop("resume:" + job_id, None)
-
     def _job_api(self, segments: list[str]):
         """/api/jobs/<job_id>/... ：资料与完整产物只读视图（B3）。
 
@@ -683,6 +957,7 @@ class Handler(BaseHTTPRequestHandler):
         if job_dir is None:
             return self._send(404, {"error": "job 不存在"})
         if len(segments) == 2 and segments[1] == "sources":
+            # 来源索引是安全摘要；统计态只用白名单状态 ok/partial 计为可用。
             index = _load(job_dir / "sources.json") or {}
             records = index.get("sources", []) if isinstance(index, dict) else []
             counts: dict[str, int] = {}
@@ -705,6 +980,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not file_name:
                     return self._send(404, {"error": "该来源没有全文（重复/失败来源）"})
                 try:
+                    # 索引里的 file_name 来自任务产物，仍要再次限制在 job_dir
+                    # 内，防止损坏索引或恶意数据触发目录穿越。
                     path = resolve_under(job_dir, file_name)
                     text = path.read_text(encoding="utf-8")
                 except Exception:
@@ -805,6 +1082,8 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     return self._send(404, {"error": "产物文件不可读或路径不受控"})
                 # S5-05：只导出任务内登记产物；按附件下发，预览不执行（前端 pre/DOM 渲染）
+                # 文件名从已登记的相对路径取 basename，Content-Type 保持
+                # text/plain 并禁止嗅探，避免把任务产物当可执行网页打开。
                 return self._send(200, raw, "text/plain; charset=utf-8",
                                   extra_headers={
                                       "Content-Disposition":
@@ -815,6 +1094,12 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- GET 页面 ----
     def do_GET(self):  # noqa: N802
+        """路由只读页面和观察 API。
+
+        页面、运行列表、模型诊断、任务详情、证据/产物读取和导出都走 GET。
+        动态段落来自持久化产物，不存在时返回空数据或受控 404；这里不创建
+        任务、不触发模型调用，也不返回 API Key。
+        """
         url = urlparse(self.path)
         if url.path in ("/", "/index.html"):
             return self._send(200, INDEX_HTML, "text/html; charset=utf-8")
@@ -822,6 +1107,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"runs": self.state.list_runs()})
         if url.path == "/api/model/config":
             return self._send(200, self.state.model_config_view())
+        if url.path == "/api/context/health":
+            from src.harness.memory.knowledge import knowledge_health
+            from src.harness.memory.long_term import LongTermStore
+
+            counts = {}
+            for record in LongTermStore(self.state.workspaces / "memory_store.json").list(include_expired=True):
+                kind = counts.setdefault(record.kind, {"active": 0, "expired": 0})
+                kind["expired" if record.is_expired() else "active"] += 1
+            return self._send(200, {"knowledge": knowledge_health(), "memory_counts": counts})
         if url.path == "/api/config":
             query = parse_qs(url.query, keep_blank_values=True)
             info = diagnose_config(
@@ -853,12 +1147,16 @@ class Handler(BaseHTTPRequestHandler):
                 events = _load_trace(d / "trace.jsonl")
                 return self._send(200, {"events": events})
             if view == "events":        # Streaming 轮询：?after=N
+                # 前端用 after 做增量轮询；返回的 after 是当前事件总数，
+                # 即使文件被追加，也不重复发送此前已经观察过的事件。
                 after = int(parse_qs(url.query).get("after", ["0"])[0])
                 events = _load_trace(d / "trace.jsonl")
                 return self._send(200, {"after": len(events),
                                         "new": events[after:]})
             if view == "tools":
                 return self._send(200, {"tools": _tool_cards(d)})
+            if view == "context":
+                return self._send(200, _context_diagnostics(_load(d / "context.json")))
             if view == "plan":
                 return self._send(200, _load(d / "plan.json") or {"note": "无 plan"})
             if view == "workspace":
@@ -879,6 +1177,13 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"error": f"未知路径 {self.path}"})
 
     def do_POST(self):  # noqa: N802
+        """处理受保护的写请求。
+
+        先拒绝非回环 Host、超大请求体和非 JSON 内容类型，再分派模型配置、
+        新建任务、补充输入、取消、恢复、改稿和 HITL 决策。拒绝路径先排空
+        body，防止客户端在读取响应时遇到 TCP RST。所有业务异常都映射成
+        不含敏感信息的 HTTP 错误。
+        """
         self._body_consumed = False
         # S5-09：写接口只接受本机回环 Host；限制请求体大小；正文必须 JSON
         # （拒绝路径先排空请求体再响应，O-07：未读 body 就关闭会以 RST 打断客户端）
@@ -930,6 +1235,8 @@ class Handler(BaseHTTPRequestHandler):
             if active is None:
                 return self._send(404, {"error": "没有待输入项"})
             row = self.state.queue.get(parts[2]) or {}
+            # 状态检查与合并之间存在并发窗口；任务必须仍处于挂起态，响应
+            # 明确说明答案没有合并，避免前端误以为输入已经生效。
             if row.get("status") != HOLD_FOR_INPUT:
                 return self._send(409, {"error": "该任务已不在等待补充状态（可能已执行或已结束），"
                                                  "补充内容未合并；如需新条件请新建任务或追问改稿。"})
@@ -971,34 +1278,40 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"error": "未知路径"})
 
     def log_message(self, *args):  # noqa: D401 —— 安静
+        """覆盖标准库访问日志，避免把请求路径中的任务标识反复打印到终端。"""
         pass
 
 
 def _load_trace(path: Path) -> list[dict]:
+    """逐行读取 JSONL trace，跳过空行并容忍损坏文件。
+
+    观察页面属于诊断视图，单条格式错误或文件尚不存在时返回空列表，而不是
+    让整个 API 失败。
+    """
     try:
-        return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()
-                if x.strip()]
+        events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+                  if line.strip()]
+        for event in events:
+            if event.get("type") in ("tool_call", "tool_result"):
+                event.pop("arguments", None)
+                old_result = event.pop("result", None)
+                if isinstance(old_result, str):
+                    event.setdefault("result_chars", len(old_result))
+        return events
     except Exception:
         return []
 
 
 def _tool_cards(run_dir: Path) -> list[dict]:
-    """从 trace 里把成对的 tool_call/tool_result 做成工具卡。"""
+    """从工具结果事件提取可公开的观测元数据。"""
     events = _load_trace(run_dir / "trace.jsonl")
-    cards, pending = [], {}
-    for ev in events:
-        if ev.get("type") == "tool_call":
-            key = ev.get("event_id") or ev.get("timestamp")
-            pending[key] = {"name": ev.get("name"), "arguments": ev.get("arguments"),
-                            "latency": ev.get("latency")}
-        elif ev.get("type") == "tool_result":
-            name = ev.get("name")
-            card = {"name": name, "result": (ev.get("result") or "")[:300],
-                    "latency": ev.get("latency")}
-            cards.append(card)
-    return cards
+    return [{"name": event.get("name"), "result_chars": event.get("result_chars"),
+             "latency": event.get("latency")}
+            for event in events if event.get("type") == "tool_result"]
 
 
+# 完整前端作为原始字符串内嵌，避免独立静态文件部署和路径穿越面。下面这行
+# 到对应结束三引号之间都是浏览器源码，本轮注释任务不得改动其中任何一个字。
 INDEX_HTML = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -1567,6 +1880,7 @@ tbody tr{cursor:pointer;transition:.12s}tbody tr:hover td{background:rgba(32,39,
                 <button class="observe-tab active" data-obtab="answer" onclick="switchObserveTab('answer',this)">最终回答</button>
                 <button class="observe-tab" data-obtab="trace" onclick="switchObserveTab('trace',this)">Trace</button>
                 <button class="observe-tab" data-obtab="tools" onclick="switchObserveTab('tools',this)">Tools</button>
+                <button class="observe-tab" data-obtab="context" onclick="switchObserveTab('context',this)">上下文</button>
                 <button class="observe-tab" data-obtab="plan" onclick="switchObserveTab('plan',this)">Plan</button>
                 <button class="observe-tab" data-obtab="stream" onclick="switchObserveTab('stream',this)">事件流</button>
                 <button class="observe-tab" data-obtab="hitl" onclick="switchObserveTab('hitl',this)">人工审批</button>
@@ -1575,6 +1889,7 @@ tbody tr{cursor:pointer;transition:.12s}tbody tr:hover td{background:rgba(32,39,
             <div class="card card-pad" id="ob-answer"><div id="answer" style="white-space:pre-wrap;color:var(--text2);font-size:11.5px;line-height:1.75">—</div></div>
             <div class="card card-pad hidden" id="ob-trace"><div id="trace" class="trace-list"></div></div>
             <div class="card card-pad hidden" id="ob-tools"><div id="tools"></div></div>
+            <div class="card card-pad hidden" id="ob-context"><div id="contextHealth"></div><div id="runContext"></div></div>
             <div class="card card-pad hidden" id="ob-plan"><div id="plan" class="json-box"></div></div>
             <div class="card card-pad hidden" id="ob-stream"><div id="stream" class="console"></div></div>
             <div class="card card-pad hidden" id="ob-hitl">
@@ -2066,7 +2381,7 @@ async function loadRuns(){
   }catch(e){host.replaceChildren(empty('加载失败',e.message))}
 }
 async function showRun(id,el){
-  currentRun=id;runPollToken++;const token=runPollToken;document.querySelectorAll('.run-item').forEach(x=>x.classList.remove('active'));el?.classList.add('active');$('runTitle').textContent=id;$('stream').textContent='';pollRun(id,token)
+  currentRun=id;runPollToken++;const token=runPollToken;document.querySelectorAll('.run-item').forEach(x=>x.classList.remove('active'));el?.classList.add('active');$('runTitle').textContent=id;$('stream').textContent='';pollRun(id,token);if(!($('ob-context').classList.contains('hidden')))loadContextHealth()
 }
 async function pollRun(id,token){
   let after=0,url='/api/runs/'+encodeURIComponent(id);
@@ -2082,8 +2397,23 @@ async function pollRun(id,token){
   }
 }
 function renderTrace(events){const h=$('trace');h.replaceChildren();if(!events.length){h.append(empty('暂无Trace'));return}events.slice(-120).forEach(e=>{const type=String(e.type||''),cls=type.includes('tool')?'tool':type.includes('llm')?'llm':type.includes('run')?'run':'';const r=node('div',null,'trace '+cls);r.append(node('i'));const x=node('div');x.append(node('strong',type||'event'),node('span',[e.node,fmtTime(e.timestamp)].filter(Boolean).join(' · ')));const detail={...e};delete detail.type;delete detail.node;delete detail.timestamp;delete detail.run_id;const c=node('code',JSON.stringify(detail).slice(0,420));x.append(c);r.append(x);h.append(r)})}
-function renderTools(items){const h=$('tools');h.replaceChildren();if(!items.length){h.append(empty('暂无Tool调用'));return}items.forEach(t=>{const c=node('div',null,'tool-card');c.append(node('strong',t.name||'tool'),node('code',(t.result||'').slice(0,700)));h.append(c)})}
-function switchObserveTab(name,btn){document.querySelectorAll('[data-obtab]').forEach(x=>x.classList.toggle('active',x.dataset.obtab===name));['answer','trace','tools','plan','stream','hitl'].forEach(x=>$('ob-'+x).classList.toggle('hidden',x!==name))}
+function renderTools(items){const h=$('tools');h.replaceChildren();if(!items.length){h.append(empty('暂无Tool调用'));return}items.forEach(t=>{const c=node('div',null,'tool-card');const stats=[t.result_chars==null?'':`输出 ${t.result_chars} 字符`,t.latency==null?'':`${t.latency.toFixed(3)} 秒`].filter(Boolean);c.append(node('strong',t.name||'tool'),node('code',stats.join(' · ')));h.append(c)})}
+function switchObserveTab(name,btn){document.querySelectorAll('[data-obtab]').forEach(x=>x.classList.toggle('active',x.dataset.obtab===name));['answer','trace','tools','context','plan','stream','hitl'].forEach(x=>$('ob-'+x).classList.toggle('hidden',x!==name));if(name==='context')loadContextHealth()}
+async function loadContextHealth(){
+  const selected=currentRun, health=$('contextHealth'), run=$('runContext');
+  try{
+    const [info,diag]=await Promise.all([api('/api/context/health'),selected?api('/api/runs/'+encodeURIComponent(selected)+'/context'):{}]);
+    if(selected!==currentRun)return;
+    health.replaceChildren(node('h3','知识与记忆'));
+    const labels={eligible:'可用',invalid:'元数据无效',future:'未来生效',expired:'已过期',excluded_by_governance:'被治理规则排除'};
+    for(const item of info.knowledge||[])health.append(kv(item.name,[item.version,labels[item.status]].filter(Boolean).join(' · ')));
+    for(const [kind,counts] of Object.entries(info.memory_counts||{}))health.append(kv(kind,`可用 ${counts.active} · 过期 ${counts.expired}`));
+    run.replaceChildren(node('h3','本次上下文'));
+    if(diag.skill_candidates?.length)run.append(kv('技能候选',diag.skill_candidates.join('、')));
+    if(!diag.rounds?.length)run.append(empty('暂无上下文记录'));
+    for(const round of diag.rounds||[]){const stats=round.stats||{};run.append(kv('第 '+round.round+' 轮',`技能 ${round.skill||'—'} · 记忆 ${round.memory_count} · 估算 ${stats.total_estimated??'—'} tokens · 裁剪 ${stats.dropped_history_messages??0} 条`));if(round.knowledge?.length)run.append(kv('项目知识',round.knowledge.join('、')))}
+  }catch(e){health.textContent=e.message}
+}
 async function hitl(){if(!currentRun||!pendingRequest)return;try{await api('/api/hitl/decide',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({run_id:currentRun,request_id:pendingRequest.request_id,action:$('act').value})});$('hitlmsg').textContent='已提交';$('decide').disabled=true;toast('审批决策已提交')}catch(e){toast(e.message)}}
 
 async function loadEval(){const mode=$('mode').value;try{const d=await api('/api/eval?mode='+encodeURIComponent(mode)),h=$('eval');h.replaceChildren();if(d.note)h.append(node('div',d.note,'notice'));if(d.meta)h.append(kv('模式',d.meta.mode||mode));if(d.totals){const grid=node('div',null,'kv-grid');Object.entries(d.totals).slice(0,8).forEach(([k,v])=>grid.append(kv(k,typeof v==='object'?JSON.stringify(v):v)));h.append(grid)}}catch(e){$('eval').textContent=e.message}}
@@ -2107,7 +2437,17 @@ loadConfig();loadJobs();route();
 
 def make_server(workspaces: Path | None = None, port: int = 8765, *,
                 tool_registry=None, approval_timeout: float = 300, settings=None) -> ThreadingHTTPServer:
+    """构建绑定本机回环地址的工作台服务器。
+
+    每次调用创建独立 ``BoundHandler`` 子类和 WorkbenchState，随后执行启动
+    恢复并拉起 worker。若恢复扫描失败，会先关闭 socket 再把异常抛给启动器，
+    防止留下一个看似可用但队列永远不会推进的服务。
+
+    返回的 server 已包装 ``server_close``：关闭服务时必须先停止 worker，
+    否则测试或热重载会遗留后台线程。
+    """
     class BoundHandler(Handler):
+        """将请求处理器绑定到本次服务器专用的 WorkbenchState。"""
         state = WorkbenchState(Path(workspaces) if workspaces else DEFAULT_WORKSPACES,
                                tool_registry, approval_timeout, settings)
     server = ThreadingHTTPServer(("127.0.0.1", port), BoundHandler)
@@ -2121,6 +2461,7 @@ def make_server(workspaces: Path | None = None, port: int = 8765, *,
     original_close = server.server_close
 
     def close_with_worker():
+        """先通知 worker 停止，再执行原始 socket 关闭。"""
         state.stop_worker()
         original_close()
 
@@ -2129,6 +2470,7 @@ def make_server(workspaces: Path | None = None, port: int = 8765, *,
 
 
 def main() -> None:
+    """解析端口参数并以前台方式运行本地工作台。"""
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()

@@ -13,6 +13,7 @@ D1-03 引用契约：SourceRef / EvidenceRef / ArtifactRef 与结构化子结果
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import re
 
 
 @dataclass
@@ -24,6 +25,7 @@ class SourceRef:
     source_version: int = 1
 
     def to_dict(self) -> dict:
+        """序列化为普通字典。"""
         return asdict(self)
 
 
@@ -40,6 +42,7 @@ class EvidenceRef:
     locator: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
+        """序列化为普通字典，保留 locator 原始结构。"""
         return asdict(self)
 
 
@@ -51,6 +54,7 @@ class ArtifactRef:
     name: str
 
     def to_dict(self) -> dict:
+        """序列化为普通字典。"""
         return asdict(self)
 
 
@@ -67,6 +71,7 @@ class StructuredSubResult:
     truncation_note: str = ""               # 摘要被截断/省略时必须显式说明
 
     def to_dict(self) -> dict:
+        """递归序列化子结果及其三类引用（不包含对象实例）。"""
         return {
             "child_job_id": self.child_job_id, "role": self.role,
             "draft_level": self.draft_level,
@@ -136,6 +141,65 @@ def collect_child_refs(workspace_root, child_job_id: str, *,
                                       + "；sources.json 读取失败").lstrip("；")
     return result
 
+def inherit_child_evidence(store, children: list[dict]) -> list[dict]:
+    """仅接收与根任务原始来源版本及全文定位一致的子证据。"""
+    from collections import Counter
+
+    from src.application.pipeline.evidence import (EvidenceStore, MAX_FACT,
+                                                   MAX_ITEMS_PER_SOURCE, MAX_QUOTE)
+    from src.application.pipeline.model import StageError
+
+    records = {item["source_id"]: item for item in store.load_index()
+               if item["status"] in ("ok", "partial") and item.get("content_hash")}
+    selected = []
+    counts = Counter()
+    seen = set()
+    texts = {}
+    for child in children:
+        child_id = child.get("child_job_id") or ""
+        if child.get("failure") or not re.fullmatch(r"job_[0-9a-f]{32}", child_id):
+            continue
+        try:
+            snapshot = EvidenceStore(store.job_dir.parent / child_id).load_snapshot()
+        except StageError:
+            continue
+        versions = snapshot.get("sources") or {}
+        for item in snapshot.get("items", []):
+            source_id = item.get("source_id")
+            record = records.get(source_id)
+            if not record or counts[source_id] >= MAX_ITEMS_PER_SOURCE:
+                continue
+            if versions.get(source_id) != [record["content_hash"], record["source_version"]]:
+                continue
+            quote, fact = item.get("quote"), item.get("fact")
+            start, end = item.get("start"), item.get("end")
+            tag, evidence_id = item.get("tag"), item.get("evidence_id")
+            if (not isinstance(quote, str) or not 0 < len(quote) <= MAX_QUOTE
+                    or not isinstance(fact, str) or not 0 < len(fact) <= MAX_FACT
+                    or tag not in ("F", "I", "U") or not isinstance(evidence_id, str)
+                    or not EvidenceStore.is_id(evidence_id) or type(start) is not int
+                    or type(end) is not int or start < 0 or end != start + len(quote)):
+                continue
+            if source_id not in texts:
+                texts[source_id] = (store.full_text(source_id) or "", store.segments(source_id))
+            text, segments = texts[source_id]
+            key = (source_id, start, end, fact, tag)
+            if text[start:end] != quote or key in seen:
+                continue
+            segment = next((segment for segment in segments
+                            if segment["start"] <= start < segment["end"]), None)
+            if segment is None:
+                continue
+            locator = {key: segment[key] for key in ("heading", "paragraph", "start", "end", "page")
+                       if segment.get(key) is not None}
+            selected.append({"source_id": source_id, "fact": fact, "quote": quote,
+                             "tag": tag, "start": start, "end": end, "locator": locator,
+                             "child_job_id": child_id, "child_evidence_id": evidence_id})
+            counts[source_id] += 1
+            seen.add(key)
+    return selected
+
+
 def _match_child_by_quote(quote: str, children: list[dict] | None):
     """按摘录前缀在编排子结果中找中间溯源；匹配不上返回 None（不编造）。"""
     for child in children or []:
@@ -196,7 +260,8 @@ def build_citation_lineage(job_dir, children: list[dict] | None = None) -> list[
     if not evidence_path.exists():
         return []
     try:
-        items = json.loads(evidence_path.read_text(encoding="utf-8")).get("items", [])
+        snapshot = json.loads(evidence_path.read_text(encoding="utf-8"))
+        items = snapshot.get("items", [])
     except Exception:
         return []
     sources_by_id = {}
@@ -212,7 +277,7 @@ def build_citation_lineage(job_dir, children: list[dict] | None = None) -> list[
         source_id = str(item.get("source_id", ""))
         record = sources_by_id.get(source_id, {})
         quote = str(item.get("quote") or "")
-        matched = _match_child_by_quote(quote, children)
+        matched = (_match_child_by_quote(quote, children) if "sources" not in snapshot else None)
         lineage.append({
             "root_evidence_id": item.get("evidence_id", ""),
             "root_source_id": source_id,
@@ -227,8 +292,8 @@ def build_citation_lineage(job_dir, children: list[dict] | None = None) -> list[
             "original_address": str(record.get("original_address") or ""),
             "final_url": str(record.get("final_url") or ""),
             "source_status": str(record.get("status") or ""),
-            "child_job_id": str((matched or {}).get("job_id", "")),
-            "child_evidence_id": str((matched or {}).get("evidence_id", "")),
+            "child_job_id": str(item.get("child_job_id") or (matched or {}).get("job_id", "")),
+            "child_evidence_id": str(item.get("child_evidence_id") or (matched or {}).get("evidence_id", "")),
         })
     return lineage
 

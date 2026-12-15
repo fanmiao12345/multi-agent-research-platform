@@ -1,3 +1,8 @@
+"""统一应用入口与根任务账本回归测试。
+
+覆盖 TaskRequest 预算/模式边界、未知用量熔断、父子 run 归属、失败持久化
+和 CLI/应用共用入口。测试使用桩模型，不发起真实模型或网络请求。
+"""
 import json
 from dataclasses import replace
 
@@ -11,17 +16,42 @@ from src.llm.mock import MockLLM
 
 
 class RealStub:
+    """可记录调用次数并提供可控 token 用量的真实模式适配器桩。"""
+
     model_name = "deepseek-chat"
     run_mode = "real"
     provider = "test"
 
     def __init__(self, usage=None):
+        """初始化调用计数和可选用量。"""
         self.calls = 0
         self.usage = usage if usage is not None else {"prompt_tokens": 10, "completion_tokens": 2}
 
     def chat(self, messages, tools=None):
+        """记录一次调用并返回固定完成文本。"""
         self.calls += 1
         return ChatResult(content="done", usage=self.usage)
+
+
+@pytest.mark.parametrize("orchestration", ["fixed", "fanout"])
+def test_cli_plan_preview_is_read_only_in_real_mode(tmp_path, monkeypatch, capsys, orchestration):
+    import sys
+
+    from src.harness.models import factory
+    from src.interfaces import cli
+
+    def unexpected_adapter(*args, **kwargs):
+        pytest.fail("预览不得构造真实模型")
+
+    monkeypatch.setattr(factory, "build_adapter", unexpected_adapter)
+    monkeypatch.setattr(sys, "argv", ["cli", "研究公开示例", "--mode", "real",
+                                      "--flow", "research", "--orchestration", orchestration,
+                                      "--plan-only", "--workspace", str(tmp_path)])
+    with pytest.raises(SystemExit) as result:
+        cli.main()
+    assert result.value.code == 0
+    assert json.loads(capsys.readouterr().err)["orchestration_plan"]["mode"] == orchestration
+    assert not (tmp_path / "jobs").exists()
 
 
 @pytest.mark.parametrize("fields", [
@@ -29,11 +59,13 @@ class RealStub:
     {"max_output_tokens": -1}, {"max_seconds": float("nan")}, {"max_cost": -1},
 ])
 def test_request_rejects_invalid_limits(fields):
+    """验证任务、模式、调用数、时长和费用非法值被拒绝。"""
     with pytest.raises(ValueError):
         TaskRequest(**({"task": "test"} | fields))
 
 
 def test_request_explicit_modes_and_zero_budget():
+    """验证 force_mock 与显式模式冲突被拒，零预算保持显式值。"""
     request = TaskRequest.from_payload({"task": "test", "force_mock": True, "max_cost": 0})
     assert request.mode == "mock" and request.max_cost == 0
     with pytest.raises(ValueError):
@@ -43,6 +75,7 @@ def test_request_explicit_modes_and_zero_budget():
 @pytest.mark.parametrize("limits", [{"max_calls": 0}, {"max_cost": 0},
     {"max_output_tokens": 0}, {"max_seconds": 0}])
 def test_application_zero_budget_never_calls_model(tmp_path, limits):
+    """验证每个零预算维度都不会发出模型请求并取消账本。"""
     llm = RealStub()
     result = ResearchApplication(TaskRequest("test", mode="real", **limits),
                                  llm=llm, workspace_root=tmp_path).run()
@@ -52,6 +85,7 @@ def test_application_zero_budget_never_calls_model(tmp_path, limits):
 
 
 def test_application_records_actual_run_and_no_prompt_in_ledger(tmp_path):
+    """验证实际 run 写入根账本，且账本不保存模型消息正文。"""
     result = ResearchApplication(TaskRequest("计算6*7"), llm=MockLLM(), workspace_root=tmp_path).run()
     data = json.loads((tmp_path / "jobs" / result.root_job_id / "ledger.json").read_text())
     assert "42" in result.final_text
@@ -63,6 +97,7 @@ def test_application_records_actual_run_and_no_prompt_in_ledger(tmp_path):
 
 
 def test_unknown_usage_stops_next_auxiliary_call(tmp_path):
+    """验证一次未知用量调用后，下一次辅助调用被预算闸门阻止。"""
     ledger = JobLedger(tmp_path / "job", TaskRequest("test", mode="real"))
     llm = RealStub(usage={})
     with job_scope(ledger):
@@ -73,6 +108,7 @@ def test_unknown_usage_stops_next_auxiliary_call(tmp_path):
 
 
 def test_auxiliary_calls_share_root_and_budget_stop_is_not_swallowed(tmp_path):
+    """验证规划/重规划共享根预算且预算异常向外传播。"""
     from src.harness.planning.planner import plan_task
     from src.harness.planning.replanner import replan
     from src.harness.context.compressors import summarize_head
@@ -88,6 +124,7 @@ def test_auxiliary_calls_share_root_and_budget_stop_is_not_swallowed(tmp_path):
 
 
 def test_unknown_price_and_failure_are_not_free_calls(tmp_path):
+    """验证未知价格调用前拒绝，失败调用按未知用量保守记账且不带出异常正文。"""
     llm = RealStub()
     llm.model_name = "no-price"
     ledger = JobLedger(tmp_path / "unknown", TaskRequest("test", mode="real"))
@@ -107,6 +144,7 @@ def test_unknown_price_and_failure_are_not_free_calls(tmp_path):
 
 
 def test_output_limit_and_elapsed_time_stop(tmp_path):
+    """验证输出 token 上限和运行时长上限能阻止后续模型调用。"""
     ledger = JobLedger(tmp_path / "tokens", TaskRequest("test", mode="real", max_output_tokens=2))
     with job_scope(ledger):
         model_call(RealStub(), [])
@@ -137,6 +175,7 @@ def test_time_budget_ignores_system_sleep_gap(tmp_path):
 
 
 def test_parallel_stages_inherit_one_root_and_serialize_budget(tmp_path):
+    """验证 fan-out 并发 worker 共用根账本且调用额度串行扣减。"""
     from src.orchestration.fanout import run_fanout
     ledger = JobLedger(tmp_path / "parallel", TaskRequest("test", mode="real", max_calls=1))
     llm = RealStub()
@@ -148,6 +187,7 @@ def test_parallel_stages_inherit_one_root_and_serialize_budget(tmp_path):
 
 
 def test_write_intent_before_call_and_closed_job_cannot_spend(tmp_path, monkeypatch):
+    """验证意图写入失败时模型不调用，已结束任务不能继续消费。"""
     ledger = JobLedger(tmp_path / "job", TaskRequest("test"))
     llm = RealStub()
     def broken_write():
@@ -163,11 +203,13 @@ def test_write_intent_before_call_and_closed_job_cannot_spend(tmp_path, monkeypa
 
 
 def test_application_rejects_mode_mismatch(tmp_path):
+    """验证适配器运行模式与请求模式不一致时应用拒绝启动。"""
     with pytest.raises(ValueError, match="模式不一致"):
         ResearchApplication(TaskRequest("test", mode="real"), llm=MockLLM(), workspace_root=tmp_path)
 
 
 def test_judge_summary_and_rerank_are_in_root_ledger(tmp_path):
+    """验证辩论判定、摘要和技能重排费用都归入同一根账本。"""
     from src.orchestration.debate import run_debate
     from src.harness.context.compressors import summarize_head
     from src.harness.skills.router import route
@@ -185,6 +227,7 @@ def test_judge_summary_and_rerank_are_in_root_ledger(tmp_path):
 
 
 def test_parent_child_runs_inherit_job_through_tool_thread(tmp_path):
+    """验证工具线程创建的子 run 继承父 run 与根任务标识。"""
     from config.settings import Settings
     from src.harness.runtime.agent_runtime import AgentRuntime
     from src.harness.tools.executor import ToolExecutor
@@ -207,6 +250,7 @@ def test_parent_child_runs_inherit_job_through_tool_thread(tmp_path):
 
 
 def test_real_provider_receives_remaining_limits_and_no_hidden_retries(tmp_path, monkeypatch):
+    """验证真实 provider 收到剩余 token/时间上限且关闭 SDK 隐式重试。"""
     from config.settings import Settings
     from types import SimpleNamespace
     from src.llm.provider import OpenAICompatibleLLM
@@ -229,6 +273,7 @@ def test_real_provider_receives_remaining_limits_and_no_hidden_retries(tmp_path,
 
 
 def test_application_failure_persists_root_and_cli_uses_same_entry(tmp_path):
+    """验证应用失败仍持久化根任务，CLI 与统一入口产出相同账本。"""
     import os
     import subprocess
     import sys

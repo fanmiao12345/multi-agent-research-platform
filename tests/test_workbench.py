@@ -1,5 +1,10 @@
 # -*- coding: utf-8 -*-
-"""测试：Web Agent Workbench API（M11 步骤 111-119，端到端 HTTP）。"""
+"""测试：Web Agent Workbench API（M11 步骤 111-119，端到端 HTTP）。
+
+每个 fixture 在临时 workspace 启动真实本地 HTTP 服务，覆盖页面、配置脱敏、
+运行事件、任务详情、人工审批与并发请求。服务只监听回环地址，模型调用由
+桩/Mock 替代；测试重点是接口边界和持久化事实。
+"""
 import http.client
 import json
 import os
@@ -20,6 +25,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 @pytest.fixture()
 def client():
+    """启动临时 Workbench，并清理连接、待审批、后台线程和目录。"""
     ws = os.path.join(ROOT, "workspaces", "_t_web_" + uuid.uuid4().hex[:6])
     os.makedirs(ws, exist_ok=True)
     server = make_server(workspaces=ws, port=0)
@@ -46,6 +52,7 @@ def client():
 
 
 def _get(conn, path):
+    """发送 GET 并解析 JSON 响应。"""
     conn.request("GET", path)
     resp = conn.getresponse()
     body = resp.read().decode("utf-8")
@@ -53,6 +60,7 @@ def _get(conn, path):
 
 
 def _post(conn, path, payload):
+    """发送 JSON POST 并解析 JSON 响应。"""
     conn.request("POST", path, body=json.dumps(payload),
                  headers={"Content-Type": "application/json"})
     resp = conn.getresponse()
@@ -61,6 +69,7 @@ def _post(conn, path, payload):
 
 
 def test_index_and_run_dashboard(client):
+    """首页和空 run 列表应能由本地服务返回。"""
     conn, ws = client
     conn.request("GET", "/")
     resp = conn.getresponse()
@@ -74,6 +83,7 @@ def test_index_and_run_dashboard(client):
 
 
 def test_config_api_and_real_missing_key_are_safe(client, monkeypatch):
+    """真实模式缺 Key 时诊断和任务启动都应安全失败。"""
     conn, ws = client
     monkeypatch.setenv("MODEL_PROVIDER", "deepseek")
     monkeypatch.setenv("MODEL_API_KEY", "")
@@ -88,7 +98,54 @@ def test_config_api_and_real_missing_key_are_safe(client, monkeypatch):
     assert not _get(conn, "/api/config?mode=")[1]["ready"]
 
 
+def test_context_diagnostics_only_return_observation_metadata(client, monkeypatch):
+    from src.harness.memory import knowledge
+    from src.harness.memory.long_term import LongTermStore
+
+    conn, ws = client
+    workspace = Path(ws)
+    store = LongTermStore(workspace / "memory_store.json")
+    active = store.remember("semantic", "SYNTHETIC_MEMORY_BODY", source="SYNTHETIC_SOURCE")
+    store.remember("semantic", "SYNTHETIC_EXPIRED_BODY", expires_at="2000-01-01T00:00:00Z")
+    root = workspace / "fixtures"
+    root.mkdir()
+    (root / "sample.md").write_text(
+        "---\ntopic: sample\nauthority: reference\nversion: 1\nupdated_at: 2000-01-01\n"
+        "---\nSYNTHETIC_KNOWLEDGE_BODY", encoding="utf-8")
+    health_check = knowledge.knowledge_health
+    monkeypatch.setattr(knowledge, "knowledge_health", lambda: health_check(root))
+
+    status, health = _get(conn, "/api/context/health")
+    assert status == 200
+    assert health["memory_counts"] == {"semantic": {"active": 1, "expired": 1}}
+    assert [item["status"] for item in health["knowledge"]] == ["eligible"]
+    assert "SYNTHETIC_" not in json.dumps(health)
+
+    run = workspace / "run_context"
+    run.mkdir()
+    (run / "run.json").write_text("{}", encoding="utf-8")
+    data_path = run / "context.json"
+    data_path.write_text(json.dumps({"records": [None, {
+        "round": 1, "skill": "fixture_skill", "memory_ids": [active.id],
+        "knowledge": ["sample.md", {"body": "SYNTHETIC_KNOWLEDGE_BODY"}],
+        "skill_reason": "SYNTHETIC_REASON", "stats": {
+            "total_estimated": 40, "raw_messages": "SYNTHETIC_PROMPT_BODY"},
+    }], "skill": {"candidates": [None, {"name": "fixture_skill", "detail": "SYNTHETIC_TEXT"}]}}),
+        encoding="utf-8")
+    assert _get(conn, "/api/runs/run_context/context") == (200, {
+        "rounds": [{"round": 1, "skill": "fixture_skill", "memory_count": 1,
+                    "knowledge": ["sample.md"], "stats": {"total_estimated": 40}}],
+        "skill_candidates": ["fixture_skill"],
+    })
+
+    data_path.write_text("[null]", encoding="utf-8")
+    assert _get(conn, "/api/runs/run_context/context") == (200, {
+        "rounds": [], "skill_candidates": [],
+    })
+
+
 def test_http_root_budget_and_ledger_view(client):
+    """零调用上限应产生 cancelled 账本并可被详情 API 读取。"""
     conn, ws = client
     status, created = _post(conn, "/api/runs", {"task": "计算6*7", "mode": "mock", "max_calls": 0})
     assert status == 200
@@ -101,6 +158,7 @@ def test_http_root_budget_and_ledger_view(client):
 
 
 def test_config_api_omits_key_and_endpoint(client, monkeypatch):
+    """配置诊断响应不得回显 Key 或完整接口地址。"""
     conn, ws = client
     monkeypatch.setenv("MODEL_PROVIDER", "deepseek")
     monkeypatch.setenv("MODEL_API_KEY", "YOUR_API_KEY_HERE")
@@ -112,6 +170,7 @@ def test_config_api_omits_key_and_endpoint(client, monkeypatch):
 
 
 def test_settings_page_has_model_config_panel(client):
+    """设置页应包含模型目录、地址、Key 和模型列表控件。"""
     conn, ws = client
     conn.request("GET", "/")
     resp = conn.getresponse()
@@ -124,6 +183,7 @@ def test_settings_page_has_model_config_panel(client):
 
 
 def test_model_config_api_saves_and_masks_key(client, tmp_path, monkeypatch):
+    """保存模型配置后应脱敏，并支持同厂商留空 Key。"""
     conn, ws = client
     import config.model_config as model_config
     monkeypatch.setattr(model_config, "LOCAL_MODEL_CONFIG",
@@ -167,6 +227,7 @@ def test_model_config_api_saves_and_masks_key(client, tmp_path, monkeypatch):
 
 
 def test_model_list_api_does_not_echo_key(client, monkeypatch):
+    """厂商模型列表响应不得包含提交的 Key。"""
     conn, ws = client
     monkeypatch.setattr(
         "src.interfaces.web.workbench.fetch_models",
@@ -180,6 +241,7 @@ def test_model_list_api_does_not_echo_key(client, monkeypatch):
 
 
 def test_real_eval_does_not_display_mock_report(client, monkeypatch):
+    """真实评测未运行时应返回说明而不是展示 Mock 报告。"""
     conn, ws = client
     root = Path(ws)
     mock_report = root / "mock-report.json"
@@ -193,6 +255,7 @@ def test_real_eval_does_not_display_mock_report(client, monkeypatch):
 
 
 def test_start_run_streaming_and_trace(client):
+    """通用 Agent 运行应产生增量 trace、工具卡和终态元数据。"""
     conn, ws = client
     status, created = _post(conn, "/api/runs",
                             {"task": "帮我计算 6*7", "force_mock": True,
@@ -219,10 +282,14 @@ def test_start_run_streaming_and_trace(client):
     fields = {"run_id", "node", "type", "timestamp"}
     assert fields <= set(trace["events"][0])
 
-    # Tool Cards（114）：calculator 调用存在且带 result/latency
+    # Tool Cards（114）：calculator 调用仅公开观测元数据
     status, tools = _get(conn, f"/api/runs/{run_id}/tools")
     assert status == 200
-    assert any("42" in (c.get("result") or "") for c in tools["tools"])
+    [card] = tools["tools"]
+    assert card["name"] == "calculator" and card["result_chars"] > 0
+    assert card["latency"] >= 0 and "result" not in card
+    assert not any("arguments" in event or "result" in event for event in trace["events"]
+                   if event["type"] in ("tool_call", "tool_result"))
 
     # Meta / Dashboard（111）
     status, meta = _get(conn, f"/api/runs/{run_id}/meta")
@@ -232,6 +299,7 @@ def test_start_run_streaming_and_trace(client):
 
 
 def test_plan_workspace_hitl_eval_panels(client):
+    """计划、工作区、HITL 和评测端点应处理存在与不存在场景。"""
     conn, ws = client
     # 造一个带 plan 的 run 目录
     run_id = "plan-run-1"
@@ -267,6 +335,7 @@ def test_plan_workspace_hitl_eval_panels(client):
 
 
 def _wait_view(conn, run_id, view, predicate):
+    """轮询一个 run 视图直到条件满足，超时则让测试失败。"""
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         status, data = _get(conn, f"/api/runs/{run_id}/{view}")
@@ -279,6 +348,7 @@ def _wait_view(conn, run_id, view, predicate):
 
 @pytest.mark.parametrize("action", ["approve", "reject"])
 def test_http_approval_controls_actual_execution(client, monkeypatch, action):
+    """批准执行高风险工具，拒绝则阻止；过期 request_id 无效。"""
     from src.harness.tools.registry import ToolRegistry, ToolSpec
     from src.harness.models import factory
     from src.llm.base import ChatResult, ToolCall
@@ -289,9 +359,11 @@ def test_http_approval_controls_actual_execution(client, monkeypatch, action):
                                risk_level="HIGH"))
     monkeypatch.setattr(ToolRegistry, "with_builtins", classmethod(lambda cls: registry))
     class Brain:
+        """首次返回工具调用、随后回显工具结果的审批测试模型。"""
         model_name = "offline-approval"
         run_mode = "mock"
         def chat(self, messages, tools=None):
+            """根据最后消息类型返回工具请求或普通回答。"""
             if messages[-1]["role"] == "tool":
                 return ChatResult(content=messages[-1]["content"])
             return ChatResult(tool_calls=[ToolCall("c1", "guarded")])
@@ -317,13 +389,16 @@ def test_http_approval_controls_actual_execution(client, monkeypatch, action):
 
 
 def test_http_plain_answer_and_failure_are_visible(client, monkeypatch):
+    """普通回答完整显示，运行异常只暴露类型而非私有详情。"""
     from src.harness.models import factory
     from src.llm.base import ChatResult
     conn, ws = client
     class Brain:
+        """按输入返回普通回答或抛异常的测试模型。"""
         model_name = "offline-answer"
         run_mode = "mock"
         def chat(self, messages, tools=None):
+            """普通任务返回文本，失败任务抛出私有异常。"""
             if messages[-1]["content"] == "fail":
                 raise RuntimeError("synthetic hidden details")
             return ChatResult(content="普通回答 <img src=x onerror=void(0)>")
@@ -341,9 +416,11 @@ def test_http_plain_answer_and_failure_are_visible(client, monkeypatch):
 
 
 def test_concurrent_http_starts_keep_their_own_run_ids(client):
+    """并发启动三个 run 时每个请求应关联各自的 run_id 和输入。"""
     from concurrent.futures import ThreadPoolExecutor
     conn, ws = client
     def start(task):
+        """在独立连接上启动并等待一个任务完成。"""
         other = http.client.HTTPConnection(conn.host, conn.port, timeout=10)
         try:
             status, created = _post(other, "/api/runs", {"task": task, "force_mock": True})
@@ -360,6 +437,7 @@ def test_concurrent_http_starts_keep_their_own_run_ids(client):
 
 
 def test_expired_approval_cannot_be_replayed(tmp_path):
+    """审批等待超时应按拒绝收尾且不能被后续决策重放。"""
     from src.interfaces.web.workbench import WorkbenchState
     from src.harness.tools.registry import ToolSpec
     state = WorkbenchState(tmp_path, approval_timeout=0.1)

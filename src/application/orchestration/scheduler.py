@@ -80,6 +80,7 @@ _SYSTEM_PROMPT = f"""你是研究任务的调度智能体：分析主题，选�
 
 def _subtask(i: int, role: str, description: str, *, depends=(), parallel=False,
              covers=()) -> dict:
+    """构造启发式方案中的规范化子任务字典。"""
     return {"id": f"T{i}", "role": role, "description": description,
             "depends_on": list(depends), "parallel": parallel,
             "covers_sections": list(covers)}
@@ -197,8 +198,18 @@ class OrchestrationScheduler:
     """读题出方案：LLM 路径一次调用失败重试一次；整体失败降级 fixed 并如实记录。"""
 
     def __init__(self, llm=None, *, max_attempts: int = 2):
+        """保存模型适配器，并把尝试次数限制为至少一次。"""
         self.llm = llm
         self.max_attempts = max(1, max_attempts)
+
+    def plan_request(self, request, *, budget_caps, understanding=None):
+        allowed = (("fixed", "fanout") if request.orchestration == "auto"
+                   else (request.orchestration,))
+        source_count = len(request.texts) + len(request.files) + len(request.urls)
+        return self.plan(request.task, material_summary=f"来源 {source_count} 项",
+                         required_sections=request.required_sections,
+                         budget_caps=budget_caps, allowed_modes=allowed,
+                         understanding=understanding)
 
     def plan(self, topic: str, *, material_summary: str = "",
              constraints: str = "", required_sections: tuple[str, ...] = (),
@@ -262,13 +273,11 @@ class OrchestrationScheduler:
             except (PlanValidationError, ValueError, TypeError, AttributeError,
                     json.JSONDecodeError) as e:
                 failures.append(f"第{attempt + 1}次选型失败：{type(e).__name__}: {e}")
-        # 两次都失败：降级到已知最稳的固定流程，并如实记录"选型失败"
-        plan = heuristic_plan(topic, required_sections=required_sections,
-                              budget_caps=caps,
-                              allowed_modes=(DEFAULT_FALLBACK,) + tuple(
-                                  m for m in allowed_modes if m != DEFAULT_FALLBACK))
-        plan = dataclasses.replace(plan, mode=DEFAULT_FALLBACK,
-                                   reason="选型失败，降级固定流程（已知最稳）")
+        fallback_modes = ((DEFAULT_FALLBACK,) if DEFAULT_FALLBACK in allowed_modes
+                          else allowed_modes)
+        plan = heuristic_plan(topic, required_sections=required_sections, budget_caps=caps,
+                              allowed_modes=fallback_modes)
+        plan = dataclasses.replace(plan, reason=f"选型失败，使用 {plan.mode} 的确定性方案")
         return plan, {"scheduler": "fallback", "failures": failures,
                       "understanding": (understanding.to_dict()
                                         if understanding is not None else None),

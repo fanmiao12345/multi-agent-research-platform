@@ -8,6 +8,10 @@ URL 去重/限额 → 候选 URL 交给既有来源导入管线读取正文/登�
 
 失败语义：单个查询失败记录后继续下一查询；模式闸门/未配置/全部查询失败显式呈现，
 不假装搜过。每次搜索调用经回调入根账本（kind=search）。
+
+候选阶段只信任搜索元数据用于排序，不等于来源已可引用；调用方必须再经
+URL 策略抓取、正文提取和 SourceStore 登记，才能进入证据链。筛选/去重后的
+dropped 记录会保留原因，便于解释为什么某个候选没有占名额。
 """
 from __future__ import annotations
 
@@ -34,6 +38,11 @@ def _normalize_url(url: str) -> str:
 
 def _candidate_from_result(result, *, provider: str, query: str,
                            position: int) -> dict:
+    """把搜索 provider 的结果对象归一化为候选元数据。
+
+    URL 会去片段，摘要与日期只作为候选展示，不自动成为证据；rank 无效时
+    回退到本次查询中的位置。返回字段可直接进入 `candidates/records` JSON。
+    """
     url = _normalize_url(getattr(result, "url", "") or "")
     snippet = str(getattr(result, "snippet", "") or "").strip()
     published_date = str(getattr(result, "published_date", "") or "").strip()
@@ -84,6 +93,7 @@ def auto_search_candidates(topic: str, *, provider: str, run_mode: str = "real",
     seen = set(known)
     candidates: list[dict] = []
     records: list[dict] = []
+    # ---- 段落意图：逐个有界查询收集候选 ----
     for query in queries:
         started = time.monotonic()
         error = ""
@@ -105,8 +115,8 @@ def auto_search_candidates(topic: str, *, provider: str, run_mode: str = "real",
                 query_candidates.append(item)
                 if len(candidates) + len(query_candidates) >= max_candidates:
                     break
-        except Exception as e:  # noqa: BLE001 —— 单查询失败记录后继续下一查询
-            error = f"{type(e).__name__}: {e}"
+        except Exception:
+            error = "搜索请求失败"
         elapsed = time.monotonic() - started
         urls = [item["url"] for item in query_candidates]
         record = {
@@ -116,6 +126,7 @@ def auto_search_candidates(topic: str, *, provider: str, run_mode: str = "real",
         }
         records.append(record)
         if on_search is not None:
+            # 账本只记录查询、URL 列表、耗时和错误，不保存搜索正文/密钥。
             on_search(provider=provider_name, query=query, urls=urls,
                       elapsed_seconds=record["elapsed_seconds"], error=error)
         candidates.extend(query_candidates)

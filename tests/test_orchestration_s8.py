@@ -1,5 +1,10 @@
 # -*- coding: utf-8 -*-
-"""S8-01/02/03 离线测试：执行方案契约、护栏与预算分配、调度智能体、执行器接线。"""
+"""S8-01/02/03 离线测试：执行方案契约、护栏与预算分配、调度智能体、执行器接线。
+
+覆盖计划 schema 校验与钳位、同题/深度/数量护栏、预算预留公式、fallback、
+fanout 共享来源与子结果汇总、统一交付契约、父级账本和角色权限交集。所有
+研究应用和模型均为本地替身，验证编排边界而非真实内容质量。
+"""
 import pytest
 
 from src.application.orchestration import (
@@ -22,6 +27,7 @@ CAPS = Budget(max_calls=40, max_cost_usd=0.30, max_seconds=900)
 
 # ---- 契约 -------------------------------------------------------------------
 def _fanout_plan_dict(**over):
+    """构造一份合法 fanout 方案，并按关键字覆盖指定字段。"""
     data = {
         "schema_version": "1", "mode": "fanout",
         "reason": "两个独立子题，可并行",
@@ -44,6 +50,7 @@ def _fanout_plan_dict(**over):
 
 
 def test_contract_accepts_valid_plan_and_rejects_illegal_ones():
+    """验证合法方案可解析，未知模式/角色/依赖和非法预算被拒绝。"""
     plan = from_plan_dict(_fanout_plan_dict())
     assert plan.mode == "fanout" and len(plan.subtasks) == 3
     assert plan.budget.max_cost_usd == 0.20
@@ -100,12 +107,14 @@ def test_run_accepts_orchestrator_shared_source_files(tmp_path):
 
 
 def test_first_version_mode_catalog_is_filtered():
+    """验证未开放模式不能进入执行方案。"""
     with pytest.raises(PlanValidationError):
         from_plan_dict(_fanout_plan_dict(mode="unknown"))  # 未注册模式必须被过滤
 
 
 # ---- 预算分配（S8-03 公式）---------------------------------------------------
 def test_budget_clamp_subtract_and_pool():
+    """验证预算上钳制、成稿预留和在途扣减公式。"""
     assert Budget(max_calls=99, max_cost_usd=9.0, max_seconds=9999).clamp_to(CAPS) == CAPS
     reserve = final_reserve_of(CAPS)
     assert reserve.max_calls == 16 and abs(reserve.max_cost_usd - 0.12) < 1e-9  # 40% 预留
@@ -118,6 +127,7 @@ def test_budget_clamp_subtract_and_pool():
 
 
 def test_allocate_budget_respects_single_cap_and_sum_bound():
+    """验证子任务分配遵守单项上限和总池不超分。"""
     reserved_pool = compute_dispatchable_pool(CAPS, final_reserve=final_reserve_of(CAPS))
     shares = allocate_budget(reserved_pool, 1)
     assert shares[0].max_calls == int(reserved_pool.max_calls * 0.4)  # 单子任务 ≤ 池 40%
@@ -130,6 +140,7 @@ def test_allocate_budget_respects_single_cap_and_sum_bound():
 
 # ---- 护栏 -------------------------------------------------------------------
 def test_guards_dedup_count_and_depth():
+    """验证同题换皮、子任务总数和嵌套深度护栏。"""
     g = OrchestrationGuards(max_total_subtasks=2, max_depth=2)
     g.register_subtask("T1", "收集 A 题资料", depth=1)
     with pytest.raises(GuardViolation, match="同题重复派生"):
@@ -143,6 +154,7 @@ def test_guards_dedup_count_and_depth():
 
 # ---- 调度智能体 ----------------------------------------------------------------
 def test_heuristic_plan_is_deterministic_and_covers_sections():
+    """验证启发式方案确定性、章节覆盖及单点任务走 fixed。"""
     p1 = heuristic_plan("行业现状", complexity_signals={"independent_subtopics": 2},
                         required_sections=("资料目录",), budget_caps=CAPS)
     p2 = heuristic_plan("行业现状", complexity_signals={"independent_subtopics": 2},
@@ -156,27 +168,32 @@ def test_heuristic_plan_is_deterministic_and_covers_sections():
 
 
 class _FakeLLM:
+    """按顺序返回预设文本/异常的本地调度模型桩。"""
     # D2-01：经根网关调用需可定价与用量统计——桩声明 mock 模式与已知模型名
     model_name = "pipeline-stub"
     run_mode = "mock"
 
     def __init__(self, replies):
+        """保存按顺序消费的回复文本或异常。"""
         self.replies = list(replies)
         self.calls = 0
 
     def chat(self, messages, tools=None):
+        """返回下一条预设回复，或抛出预置异常。"""
         self.calls += 1
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
 
         class _R:
+            """模拟带 content/usage 的最小聊天结果。"""
             content = reply
             usage = {"prompt_tokens": 5, "completion_tokens": 7}
         return _R()
 
 
 def test_scheduler_llm_path_clamps_budget_and_validates():
+    """验证调度 LLM 方案会被契约校验并钳制到预算上限。"""
     data = _fanout_plan_dict(budget={"max_calls": 500, "max_cost_usd": 9.0,
                                      "max_seconds": 9999})
     llm = _FakeLLM(["前置说明\n```json\n" + __import__("json").dumps(data,
@@ -189,6 +206,7 @@ def test_scheduler_llm_path_clamps_budget_and_validates():
 
 
 def test_scheduler_retries_missing_coverage_then_falls_back():
+    """验证章节缺失重试一次，连续非法输出降级 fixed。"""
     bad = _fanout_plan_dict()                              # 先造一个缺覆盖的方案
     bad["subtasks"][2]["covers_sections"] = []
     good = _fanout_plan_dict()                             # T3 已覆盖"资料目录"
@@ -209,7 +227,9 @@ def test_scheduler_retries_missing_coverage_then_falls_back():
 
 # ---- 执行器（S8-02 接线）-------------------------------------------------------
 class _Outcome:
+    """执行器依赖的最小研究结果形状。"""
     def __init__(self, job, text, level, reason="success"):
+        """保存假研究结果的最小 outcome 字段。"""
         self.root_job_id, self.final_text = job, text
         self.draft_level, self.termination_reason = level, reason
 
@@ -218,9 +238,11 @@ class _FakeApp:
     """记录请求与运行参数（job_id/父子关系）并按任务内容返回预设结果的假研究应用。"""
 
     def __init__(self, requests, script, runs):
+        """保存请求/脚本/运行记录共享容器。"""
         self.requests, self.script, self.runs = requests, script, runs
 
     def run(self, job_id=None, parent_job_id=None):
+        """记录父子 job 参数并按脚本返回预设结果。"""
         req = self.requests[-1]
         self.runs.append({"job_id": job_id, "parent_job_id": parent_job_id,
                           "task": req.task})
@@ -233,7 +255,9 @@ def _executor_with(script, workspace_root=None):
     requests, runs = [], []
 
     def factory(workspace_root, settings, llm):
+        """返回记录请求的假 ResearchApplication 构造器。"""
         def build(request):
+            """记录本次请求并创建对应假应用。"""
             requests.append(request)
             return _FakeApp(requests, script, runs)
         return build
@@ -250,6 +274,7 @@ def _req(**over):
 
 
 def test_executor_fixed_mode_passes_request_through_unchanged(tmp_path):
+    """验证 fixed 模式原样透传请求并复用预分配根 job。"""
     req = _req(files=("a.md",), profile="p1", allow_network=True, max_cost=0)
     root = "job_" + "f" * 32
     ex, requests, runs = _executor_with(lambda r: ("job_f1", "报告", "accepted"),
@@ -273,11 +298,13 @@ def test_executor_fixed_mode_passes_request_through_unchanged(tmp_path):
     assert rec["plan"]["mode"] == "fixed"
 
 
-def test_executor_fanout_materializes_shared_sources_and_integrates_outputs(tmp_path):
+def test_executor_fanout_keeps_generated_reports_out_of_sources(tmp_path):
+    """验证 fanout 共享来源、子产出汇总、预算切分和父子记录。"""
     material = tmp_path / "a.md"
     material.write_text("# 文件资料\n\n共享文件正文。\n", encoding="utf-8")
 
     def script(req):
+        """按子题内容返回不同子结果，最终返回根报告。"""
         if "子题一" in req.task:
             return ("job_s1", "子题一小节", "accepted")
         if "子题二" in req.task:
@@ -295,8 +322,8 @@ def test_executor_fanout_materializes_shared_sources_and_integrates_outputs(tmp_
     assert record["draft_level"] == "accepted" and record["root_job_id"] == root
     root_req = requests[-1]
     integrated = "\n".join(root_req.texts)
-    assert "原始资料" in integrated and "子题一小节" in integrated   # 子产出接入根任务来源
-    assert "[子智能体 T1·researcher 产出" in integrated
+    assert "原始资料" in integrated
+    assert all("小节" not in text for request in requests for text in request.texts)
     # D3-05：原始文件/URL只在根共享库读取一次，子任务和成稿复用正文。
     assert root_req.files == () and root_req.urls == ()
     assert root_req.profile == "p1"
@@ -332,6 +359,7 @@ def test_executor_fanout_falls_back_to_settings_workspace_when_root_none(tmp_pat
     material.write_text("# 文件资料\n\n共享文件正文。\n", encoding="utf-8")
 
     def script(req):
+        """为两个子题和根成稿返回确定性结果。"""
         if "子题一" in req.task:
             return ("job_s1", "子题一小节", "accepted")
         if "子题二" in req.task:
@@ -343,7 +371,9 @@ def test_executor_fanout_falls_back_to_settings_workspace_when_root_none(tmp_pat
     requests, runs = [], []
 
     def factory(workspace_root, settings, llm):
+        """构造使用临时 settings workspace 的假应用工厂。"""
         def build(request):
+            """记录请求并返回按脚本执行的假应用。"""
             requests.append(request)
             return _FakeApp(requests, script, runs)
         return build
@@ -366,9 +396,11 @@ def test_executor_fanout_falls_back_to_settings_workspace_when_root_none(tmp_pat
 
 
 def test_executor_subtask_retry_then_degrade_not_silent(tmp_path):
+    """验证子任务首次失败重试，仍失败时显式降级且不注入空产出。"""
     calls = {"n": 0}
 
     def script(req):
+        """让 T1 首次抛错、T2 返回失败，根任务返回 draft。"""
         if "子题一" in req.task:
             calls["n"] += 1
             if calls["n"] == 1:
@@ -472,6 +504,7 @@ def test_unified_contract_normalization():
 
 
 def test_executor_record_carries_unified_block(tmp_path):
+    """验证执行器返回统一状态/交付等级块。"""
     root = "job_" + "e" * 32
     ex, requests, runs = _executor_with(lambda r: (root, "报告", "accepted"),
                                         workspace_root=tmp_path)
@@ -583,6 +616,7 @@ def test_executor_fanout_reservation_rejects_without_running(tmp_path):
     calls = {"n": 0}
 
     def script(req):
+        """记录任何实际执行；零预算场景下应保持为 0。"""
         calls["n"] += 1
         return (root, "不该被执行", "accepted")
 

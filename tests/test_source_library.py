@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""D3-05：来源版本/撤回/过期/下游引用与根任务共享来源库。"""
+"""D3-05：来源版本、撤回、过期、下游引用与根任务共享来源库。
+
+验证历史全文保留但状态失效、下游依赖可枚举、头来源只抓取一次，子任务
+通过链接复用全文而不复制或重复联网。
+"""
 import json
 
 from src.application.orchestration import OrchestrationExecutor
@@ -11,6 +15,7 @@ from tests.test_orchestration_s8 import (CAPS, _executor_with, _fanout_plan_dict
 
 
 def test_source_version_expiry_and_withdrawal_find_dependents(tmp_path):
+    """验证来源版本谱系、过期状态和撤回依赖扫描。"""
     job = tmp_path / "jobs" / "job_root"
     store = SourceStore(job)
     first = store.add_paste("第一版正文。", display_index=1)
@@ -42,6 +47,7 @@ def test_source_version_expiry_and_withdrawal_find_dependents(tmp_path):
 
 
 def test_shared_library_links_versions_without_copying_text(tmp_path):
+    """验证子任务来源通过共享库链接根来源而非复制正文。"""
     job = tmp_path / "jobs" / "job_root"
     root = SourceStore(job / "shared_sources")
     root_record = root.add_paste("共享正文。", display_index=1)
@@ -57,7 +63,36 @@ def test_shared_library_links_versions_without_copying_text(tmp_path):
     assert record.retrieved_at
 
 
+def test_native_fanout_reuses_original_sources_and_verified_child_evidence(tmp_path):
+    from tests._s4_pipeline_brain import S4Brain
+
+    source = tmp_path / "facts.md"
+    source.write_text("第一段：结论甲为 42%。\n\n第二段：方法乙可复现。", encoding="utf-8")
+    request = TaskRequest(task="写报告", mode="mock", flow="research", files=(str(source),),
+                          max_calls=50, max_seconds=300, max_cost=0.30)
+    root_id = "job_" + "e" * 32
+    brain = S4Brain()
+    executor = OrchestrationExecutor(workspace_root=tmp_path, llm=brain)
+    record = executor.execute_plan(request, from_plan_dict(_fanout_plan_dict()),
+                                   budget_caps=CAPS, root_job_id=root_id)
+    assert record["draft_level"] == "accepted"
+    root = tmp_path / "jobs" / root_id
+    manifest = json.loads((root / "source_library.json").read_text(encoding="utf-8"))
+    original = manifest["sources"][0]
+    assert original["kind"] == "file"
+    children = {entry["child_job_id"] for entry in record["subtasks"]}
+    assert len(children) == 2 and "" not in children
+    assert brain.purposes.count("evidence") == len(children)
+    evidence = json.loads((root / "evidence.json").read_text(encoding="utf-8"))["items"]
+    assert evidence and all(item["source_id"] == original["source_id"] for item in evidence)
+    assert all(item["child_job_id"] in children for item in evidence)
+    lineage = json.loads((root / "citation_lineage.json").read_text(encoding="utf-8"))["lineage"]
+    assert all(item["original_root_source_id"] == original["source_id"] for item in lineage)
+    assert all(item["child_evidence_id"] for item in lineage)
+
+
 def test_fanout_downloads_root_sources_once_and_children_reuse_text(tmp_path, monkeypatch):
+    """验证根任务只抓取共享 URL 一次且 fanout 子任务复用正文。"""
     from src.application import imports as import_module
 
     calls = []

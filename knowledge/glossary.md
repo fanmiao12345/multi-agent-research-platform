@@ -1,3 +1,10 @@
+---
+topic: project-terminology
+authority: verified
+version: 1
+updated_at: 2026-12-15
+expires_at: 2027-12-15
+---
 # 常用术语表
 
 - ReAct：Reason + Act -> Observe 的循环：模型思考、调用工具、观察结果、再思考。

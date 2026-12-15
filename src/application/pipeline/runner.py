@@ -43,18 +43,22 @@ class _StopRequest(Exception):
 
 
 def _now() -> str:
+    """返回与 run_store 一致的秒级 ISO 时间文本。"""
     return time.strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def _cp_path(job_dir: Path, name: str) -> Path:
+    """返回阶段检查点路径；未知阶段由 CP 映射抛 KeyError。"""
     return job_dir / CP[name]
 
 
 def _has_checkpoints(job_dir: Path) -> bool:
+    """判断目录是否已有任一阶段检查点。"""
     return any((job_dir / name).exists() for name in CP.values())
 
 
 def _load_cp(job_dir: Path, name: str) -> dict | None:
+    """读取阶段检查点；不存在返回 None，损坏则拒绝跳过。"""
     path = _cp_path(job_dir, name)
     if not path.exists():
         return None
@@ -66,6 +70,7 @@ def _load_cp(job_dir: Path, name: str) -> dict | None:
 
 
 def _latest_artifact_text(artifacts: ArtifactStore, kind: str) -> str | None:
+    """读取指定类型最高版本的产物文本；缺失或读取失败返回 None。"""
     versions = [a for a in artifacts.list() if a.get("kind") == kind]
     if not versions:
         return None
@@ -83,7 +88,8 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
                           initial_draft: str | None = None,
                           hard_requirements: HardRequirements | None = None,
                           delivery_kind: str = "auto", repair_callback=None,
-                          experience_notes: str = "", preference_notes: str = "") -> PipelineResult:
+                          experience_notes: str = "", preference_notes: str = "",
+                          inherited_evidence: list[dict] | None = None) -> PipelineResult:
     """执行整条链并返回结果；阶段快照写 pipeline.json。
 
     initial_draft：改稿模式（S5-04 单次改稿）——以给定原稿为上一稿，
@@ -98,6 +104,7 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
     供外部（SQLite job 行等）提交状态 —— 顺序保证"文件先、状态后"。
     """
     def infer_delivery_kind() -> str:
+        """根据显式 delivery_kind、硬章节或目标关键词判定交付类型。"""
         if delivery_kind in ("collection", "analysis", "report"):
             return delivery_kind
         if hard_requirements and hard_requirements.required_sections:
@@ -121,7 +128,9 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
     stop_query = should_stop or (lambda: False)
     hook = stage_hook or (lambda *a, **k: None)
 
+    # ---- 段落意图：进度与检查点辅助 ----
     def progress(stage: str, message: str):
+        """发送阶段进度；UI 回调异常不影响研究链。"""
         if on_progress:
             try:
                 on_progress({"type": "stage", "stage": stage, "message": message})
@@ -140,6 +149,7 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
 
     def record_stage(stage: str, status: str, artifact_ids: list[str] | None = None,
                      issues: list | None = None, message: str = ""):
+        """追加阶段记录，并在文件产物之后通知外部状态钩子。"""
         entry = {"stage": stage, "status": status,
                  "artifact_ids": artifact_ids or [],
                  "issue_counts": _count_issues(issues or []),
@@ -148,6 +158,7 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
         hook(stage, status, artifact_ids or [], message)
 
     def snapshot():
+        """把当前整条链快照写入 pipeline.json。"""
         write_json(job_dir / "pipeline.json",
                    {"schema_version": 1, "root_job_id": job_dir.name,
                     "goal": goal, "started_at": started,
@@ -155,6 +166,7 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
                     "result": result.as_dict()})
 
     def cancel_outcome(stage: str, message: str):
+        """把已保存的阶段结果收敛为 cancelled 草稿。"""
         result.draft_level = "draft"
         result.termination_reason = "cancelled"
         result.message = message
@@ -173,7 +185,20 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
         source_labels = {r.get("source_id") or "": (r.get("display") or r.get("file_name")
                                                    or "该来源")
                          for r in index}
+        previous_evidence = evidence_store.load_snapshot() if resume else {}
+        existing_items = previous_evidence.get("items", [])
+        sequence = max(previous_evidence.get("last_sequence", 0),
+                       max((int(item["evidence_id"].split("-")[-1]) for item in existing_items),
+                           default=0))
+
+        def invalidate_evidence_dependents():
+            for stage in ("material", "outline", "draft"):
+                _cp_path(job_dir, stage).unlink(missing_ok=True)
+
         if not usable:
+            if resume:
+                invalidate_evidence_dependents()
+                evidence_store.save_all([], sources={}, last_sequence=sequence)
             result.draft_level = "draft"
             result.termination_reason = "incomplete"
             result.message = ("没有可用资料：研究写作需要至少一份可用来源"
@@ -182,18 +207,28 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
             snapshot()
             return result
 
-        # ---- 证据提取（S3-04，逐来源；检查点=evidence.json）-------------
-        existing_items = evidence_store.load_all() if resume else []
-        if resume and existing_items:
-            all_items = existing_items
-            all_issues = []
+        indexed_sources = {record["source_id"]: [record.get("content_hash", ""),
+                                                    record.get("source_version", 1)]
+                           for record in usable}
+        old_sources = previous_evidence.get("sources", {})
+        reusable_ids = {source_id for source_id, version in indexed_sources.items()
+                        if old_sources.get(source_id) == version}
+        all_items = [item for item in existing_items if item["source_id"] in reusable_ids]
+        all_issues = []
+        if not resume:
+            for item in inherited_evidence or []:
+                sequence += 1
+                all_items.append({**item, "evidence_id": make_id(sequence)})
+                reusable_ids.add(item["source_id"])
+        if resume and indexed_sources == old_sources and all_items:
             record_stage("evidence", "resumed",
                          message=f"复用 {len(all_items)} 条已提取证据（不重复抽取）")
         else:
-            all_items = []
-            all_issues = []
-            sequence = 0
+            if resume:
+                invalidate_evidence_dependents()
             for pos, record in enumerate(usable, start=1):
+                if record["source_id"] in reusable_ids:
+                    continue
                 boundary("evidence")
                 progress("evidence",
                          f"正在提取证据 {pos}/{len(usable)}：{record['display']}")
@@ -209,7 +244,7 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
                     sequence += 1
                     item.evidence_id = make_id(sequence)
                     all_items.append(item)
-            evidence_store.save_all(all_items)
+            evidence_store.save_all(all_items, sources=indexed_sources, last_sequence=sequence)
             if not all_items:
                 # S8 unable 机制：零可用证据是确定性"无法完成"，不写编造报告
                 result.draft_level = "unable"
@@ -227,8 +262,8 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
 
         # ---- 素材包（S3-05）---------------------------------------------
         boundary("material")
-        if resume and _load_cp(job_dir, "material"):
-            pack_cp = _load_cp(job_dir, "material")
+        pack_cp = _load_cp(job_dir, "material") if resume else None
+        if pack_cp:
             from src.application.pipeline.model import MaterialPack
             pack = MaterialPack(topics=pack_cp["pack"]["topics"],
                                 conflicts=pack_cp["pack"]["conflicts"],
@@ -238,6 +273,8 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
             record_stage("material", "resumed",
                          message=f"复用素材包（{len(pack.topics)} 个主题）")
         else:
+            if resume:
+                invalidate_evidence_dependents()
             progress("material", "正在整理素材包")
             pack, pack_issues = run_material_stage(llm, goal, evidence_items,
                                                    labels=source_labels)
@@ -273,6 +310,8 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
                                     "title": record.title, "display": record.display,
                                     "text": store.full_text(record.source_id) or "",
                                     "segments": store.segments(record.source_id)})
+                    indexed_sources[record.source_id] = [record.content_hash, record.source_version]
+                    source_labels[record.source_id] = record.display
                     all_issues.extend(issues)
                     for item in items:
                         sequence += 1
@@ -280,7 +319,10 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
                         all_items.append(item)
                         added_evidence.append(item)
                 if added_evidence:
-                    evidence_store.save_all(all_items)
+                    invalidate_evidence_dependents()
+                if repaired:
+                    evidence_store.save_all(all_items, sources=indexed_sources, last_sequence=sequence)
+                if added_evidence:
                     evidence_items = [item if isinstance(item, dict) else item.as_dict()
                                       for item in all_items]
                     pack, pack_issues = run_material_stage(llm, goal, evidence_items,
@@ -289,6 +331,7 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
                     artifact = artifacts.save("material_pack", render_material(pack),
                                               producer="pipeline-repair")
                     pack_artifact = artifact
+                    write_json(_cp_path(job_dir, "material"), {"pack": pack.as_dict()})
                     repair_result = {"added_sources": len(repaired),
                                      "added_evidence": len(added_evidence),
                                      "remaining_gaps": len(pack.gaps)}
@@ -631,6 +674,7 @@ def run_research_pipeline(*, llm, job_dir: Path, store, goal: str,
 
 
 def _latest_artifact(artifacts: ArtifactStore, kind: str) -> dict | None:
+    """返回指定类型最高版本的产物元数据，没有则返回 None。"""
     versions = [a for a in artifacts.list() if a.get("kind") == kind]
     if not versions:
         return None
@@ -638,6 +682,7 @@ def _latest_artifact(artifacts: ArtifactStore, kind: str) -> dict | None:
 
 
 def _count_issues(issues: list) -> dict:
+    """统计 error/warn/info 数量，兼容对象和字典两种问题表示。"""
     counts = {"error": 0, "warn": 0, "info": 0}
     for issue in issues:
         severity = issue.severity if hasattr(issue, "severity") else issue.get("severity")
@@ -647,6 +692,7 @@ def _count_issues(issues: list) -> dict:
 
 
 def _version_of(artifact_id: str) -> int:
+    """从 artifact_id 的 .vN 后缀解析版本，无法解析时保守返回 1。"""
     try:
         return int(artifact_id.rsplit(".v", 1)[1])
     except (IndexError, ValueError):

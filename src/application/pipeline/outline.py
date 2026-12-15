@@ -6,6 +6,9 @@ application/pipeline/outline.py —— 提纲阶段（S3-06）
 并保留"区分事实/推断/未知"标注要求给审校程序层。
 任务硬约束（S6-05 对齐）：任务给出的必需章节在提纲中缺失时由程序补入，
 把"任务要求"变成提纲的一部分（模型自造结构不得替代任务要求）。
+
+提纲是写作阶段的约束输入，不是最终报告；required_evidence 只保留证据库中
+实际存在的 id，缺失任务章节由程序补入，模型自述无法完成时仍要给出原因和缺口。
 """
 from __future__ import annotations
 
@@ -46,8 +49,7 @@ def run_outline_stage(llm, goal: str, material_block: str,
             break
     issues: list[dict] = []
     if not data:
-        raise StageError("outline", "提纲输出不是合法 JSON 对象"
-                         + (f"；原始回复片段：{raw[:200]}" if raw else ""))
+        raise StageError("outline", "提纲输出不是合法 JSON 对象")
     cannot_answer = None
     raw_ca = data.get("cannot_answer")
     if isinstance(raw_ca, dict):
@@ -59,27 +61,32 @@ def run_outline_stage(llm, goal: str, material_block: str,
         else:
             issues.append({"severity": "warn", "code": "cannot_answer",
                            "message": "cannot_answer 缺少 reason 或 missing，已忽略"})
-    title = (data.get("title") or "").strip() or "未命名报告"
+    title = str(data.get("title") or "").strip()[:120] or "未命名报告"
     sections: list[OutlineSection] = []
-    for raw in data.get("sections") or []:
+    raw_sections = data.get("sections")
+    raw_sections = raw_sections if isinstance(raw_sections, list) else []
+    if len(raw_sections) > 12:
+        issues.append({"severity": "warn", "code": "limit", "message": "模型提纲超过 12 节，已截断"})
+    for raw in raw_sections[:12]:
         if not isinstance(raw, dict):
             continue
-        heading = (raw.get("heading") or "").strip()
+        heading = str(raw.get("heading") or "").strip()[:120]
         if not heading:
             issues.append({"severity": "warn", "code": "section",
                            "message": "提纲包含无标题章节，已丢弃"})
             continue
         required = []
-        for token in raw.get("required_evidence") or []:
+        references = raw.get("required_evidence")
+        for token in references[:16] if isinstance(references, list) else []:
             token = str(token).strip()
             if token in evidence_ids:
                 required.append(token)
             else:
                 issues.append({"severity": "error", "code": "citation",
-                               "message": f"提纲引用了不存在的证据 {token}（章节 {heading}）"})
+                               "message": "提纲引用了不存在的证据"})
         require_markers = bool(raw.get("require_fact_markers"))
         sections.append(OutlineSection(heading=heading,
-                                       purpose=(raw.get("purpose") or "").strip(),
+                                       purpose=str(raw.get("purpose") or "").strip()[:40],
                                        required_evidence=required,
                                        require_fact_markers=require_markers))
     if not sections and cannot_answer is None:
@@ -106,6 +113,7 @@ def run_outline_stage(llm, goal: str, material_block: str,
 
 
 def render_outline(title: str, sections: list[OutlineSection]) -> str:
+    """把提纲对象渲染成可版本化保存的 Markdown。"""
     lines = [f"# {title}", ""]
     for index, section in enumerate(sections, start=1):
         lines.append(f"## {index}. {section.heading}")

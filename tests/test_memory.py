@@ -1,5 +1,10 @@
 # -*- coding: utf-8 -*-
-"""测试：Memory & Knowledge（M6 步骤 65-73）。"""
+"""测试：Memory & Knowledge（M6 步骤 65-73）。
+
+覆盖进程内 LangGraph checkpointer 边界、长期 JSON 存储 CRUD/过期/持久化、
+kind 过滤、写入策略、Knowledge 检索和记忆评测指标。测试使用随机临时目录，
+结束后清理，避免污染用户工作区。
+"""
 import json
 import os
 import shutil
@@ -23,6 +28,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 @pytest.fixture()
 def store():
+    """创建落盘长期记忆并保证测试后删除。"""
     path = os.path.join(ROOT, "workspaces", "_t_mem_" + uuid.uuid4().hex[:6],
                         "memory.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -33,12 +39,14 @@ def store():
 
 # ---------- 65/66 Short-term + Checkpointer ----------
 def test_checkpointer_keeps_state_across_calls_same_thread():
+    """验证同一 MemorySaver 和 thread_id 可跨调用保留状态。"""
     cp = make_checkpointer()
     llm = MockLLM()
     app = build_agent_graph(llm, max_iterations=3, checkpointer=cp)
     cfg = thread_config("thread-m6")
 
     def _invoke(question):
+        """用共享 thread 配置调用同一个图。"""
         from src.graph.state import new_state
         return app.invoke(new_state(question, run_id="r", max_iterations=3),
                           config=cfg)
@@ -70,6 +78,7 @@ def test_checkpointer_state_does_not_cross_instances():
 
 # ---------- 67 Long-term Store ----------
 def test_store_crud_and_search(store):
+    """验证长期记忆的新增、查询、更新、搜索和删除。"""
     a = store.remember(KIND_SEMANTIC, "用户喜欢美式咖啡", source="chat", confidence=0.9)
     b = store.remember(KIND_SEMANTIC, "项目接口用 OpenAI 兼容格式")
     store.remember(KIND_EPISODIC, "上次调研失败是因为没配 Key")
@@ -83,6 +92,7 @@ def test_store_crud_and_search(store):
 
 
 def test_expired_records_hidden_by_default(store):
+    """验证过期记录默认隐藏、显式包含时才可见。"""
     import datetime
     past = (datetime.datetime.now() - datetime.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
     store.remember(KIND_SEMANTIC, "过期事实", expires_at=past)
@@ -91,6 +101,7 @@ def test_expired_records_hidden_by_default(store):
 
 
 def test_store_persists_to_disk(store):
+    """验证新 Store 实例能从 JSON 文件恢复记录。"""
     rec = store.remember(KIND_SEMANTIC, "会持久化的事实")
     reloaded = LongTermStore(store.path)
     assert reloaded.get(rec.id) is not None
@@ -125,6 +136,7 @@ def test_corrupt_store_is_preserved(tmp_path):
 
 
 def test_kind_filter():
+    """验证按 semantic/episodic 等 kind 过滤。"""
     path = os.path.join(ROOT, "workspaces", "_t_kind_" + uuid.uuid4().hex[:6], "m.json")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     s = LongTermStore(path)
@@ -155,6 +167,7 @@ def test_semantic_memory_summarizes_stable_user_statements(task, expected):
 
 
 def test_write_policy():
+    """验证只有明确、稳定或已验证的信息才可能自动写入。"""
     ok, reason = should_write("semantic", explicit=True)
     assert ok and "明确要求" in reason
     ok, _ = should_write("semantic", stable=True)
@@ -167,6 +180,7 @@ def test_write_policy():
 
 # ---------- 72 Knowledge Retrieval ----------
 def test_knowledge_load_and_retrieve():
+    """验证内置知识文档加载与关键词检索排序。"""
     docs = load_documents()
     assert {d["name"] for d in docs} == {"glossary", "project-conventions"}
     hits = retrieve("OpenAI 兼容接口 base url 是哪个", top_k=2)
@@ -177,11 +191,13 @@ def test_knowledge_load_and_retrieve():
 
 # ---------- 73 Memory Eval ----------
 def test_memory_eval_metrics(store):
+    """验证记忆评测的 precision/recall 和过期注入率。"""
     rel = store.remember(KIND_SEMANTIC, "用户喜欢喝美式咖啡，不加糖")
     other = store.remember(KIND_SEMANTIC, "项目用 Python 3.14")
     stale = store.remember(KIND_SEMANTIC, "旧结论：模型叫 X", expires_at="2000-01-01")
 
     def retrieve_fn(q):
+        """使用长期存储搜索结果模拟评测检索函数。"""
         out = store.search(q, top_k=2)
         return [(r.id, r.confidence) for r in out]
 
@@ -195,3 +211,15 @@ def test_memory_eval_metrics(store):
     assert report["stale_rate"] == 0.0
     # 过期条目不可被搜到（stale 防护在 store 层已拦截）
     assert store.get(stale.id).is_expired()
+
+
+def test_lexical_recall_ignores_character_overlap_and_expired_records(store):
+    relevant = store.remember(KIND_SEMANTIC, "研究报告使用简体中文", confidence=0.8)
+    store.remember(KIND_SEMANTIC, "关于研究课题的排期表", confidence=0.9)
+    store.remember(KIND_SEMANTIC, "研学会议以书面通知为准")
+    store.remember(KIND_SEMANTIC, "研究报告使用繁体中文", expires_at="2000-01-01")
+    before = store.get(relevant.id).to_dict()
+    assert store.search("研究报告", top_k=1)[0].id == relevant.id
+    assert store.search("通知书", top_k=1)[0].content == "研学会议以书面通知为准"
+    assert store.search("医药审批") == []
+    assert store.get(relevant.id).to_dict() == before
