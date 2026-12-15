@@ -41,6 +41,5 @@ def test_reports_render(tmp_ws):
 
 def test_deliverables_exist():
     # 交付文档落位（由 generate() 在验证阶段产出，测试只校验存在性）
-    for path in ("README.md", "docs/architecture.md",
-                 "DEV_PLAN_LangGraph_Harness_From_Scratch.md"):
+    for path in ("README.md", "docs/architecture.md"):
         assert os.path.exists(os.path.join(ROOT, path)), path

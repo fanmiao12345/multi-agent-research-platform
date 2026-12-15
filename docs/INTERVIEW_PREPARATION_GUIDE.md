@@ -1390,9 +1390,6 @@ for name, records in (("all", all_rows), ("accepted", accepted)):
 
 | 证据 | 用途 |
 |---|---|
-| [历史简历对照](RESUME_PARITY_PLAN.md) | 技术点历史映射，存在默认接入、干扰数量和统计口径过时描述 |
-| [实施日志](IMPLEMENTATION_LOG.md) | 9 月开发、引用优化、试用与校准过程 |
-| [执行状态](EXECUTION_STATUS.md) | 主线签收与已知限制；历史段落不替代当前代码 |
 | [原始机制指标 JSON](../eval/reports/resume_metrics/resume_metrics.json) | 50 轮并发、17 技能、100 记忆查询、前缀代理 |
 | [Q2 根评测报告](../eval/reports/q2_real_batch/business_report.json) | 99 记录及 958 引用统计 |
 | [Q2 独立重算](../eval/reports/q2_rescore_graded.json) | 三分离指标，accepted 子集 710 引用，历史 caveat |

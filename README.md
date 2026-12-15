@@ -1,6 +1,6 @@
 # 多 Agent 协作智能研究平台（Multi-Agent Research Platform）
 
-> 完整目标与唯一开发排期见 [开发总计划](docs/PROJECT_MASTER_PLAN.md)，当前逐项状态见 [实施清单](docs/IMPLEMENTATION_TRACKER.md)，代码基线与限制见 [执行状态](docs/EXECUTION_STATUS.md)，可用技能见 [技能目录](docs/SKILL_CATALOG.md)。研究写作是首个完整落地场景；旧版零依赖实现保留在 `legacy/`。
+> 可用技能见 [技能目录](docs/SKILL_CATALOG.md)，安装与启动见 [安装与恢复](docs/INSTALL_AND_RECOVERY.md)。研究写作是首个完整落地场景；旧版零依赖实现保留在 `legacy/`。
 
 ## 项目简介
 
@@ -10,7 +10,7 @@
 
 给一个目标，系统自行判断所需资料与工具、选择单智能体或多智能体协作方式、安排执行、检查并交付成果。支持 single / fixed / manager_worker / fanout / dynamic_team / debate 六种协作方式与有界嵌套派工，配套统一上下文、技能、记忆、预算护栏、崩溃恢复和研究工作台。
 
-功能开发与四轮整体测试优化均已完成，并通过连续 7 天真实任务试用与最终签收。开发过程细节见 [执行状态](docs/EXECUTION_STATUS.md)，历史遗留的增强项见 [优化待办](docs/OPTIMIZATION_BACKLOG.md)。
+功能开发与四轮整体测试优化均已完成，并通过连续 7 天真实任务试用与最终签收。
 
 ## 当前能做什么（用户视角）
 
@@ -108,7 +108,6 @@ B2已接入统一任务入口与根账本。Web可设置调用次数、输出Tok
 最终回答下方显示整项任务用量。出厂默认预算（研究链口径）：单任务 40 次调用、
 65536 输出 Token、600 秒、$0.15 费用护栏；`--max-calls 0`可验证零调用停止。
 时间在调用边界检查，不能强杀后台工具；费用不是账单硬封顶。模型SDK隐藏重试已关闭。
-详细用法、数据位置与限制见`docs/EXECUTION_STATUS.md`历史分区（各批交付说明已归档，记录以[实施日志](docs/IMPLEMENTATION_LOG.md)为准）。
 
 ```powershell
 # B3/B4：带资料运行（粘贴文本 / TXT/Markdown 文件只读 / 用户指定网页链接）
@@ -120,7 +119,6 @@ B2已接入统一任务入口与根账本。Web可设置调用次数、输出Tok
 单任务≤20来源、单来源≤2MB、单页下载≤10MB，超限明确拒绝不静默截断；同文转载自动去重。
 网页抓取默认安全策略：仅 http(s)、拒绝私网/回环/链路本地地址、重定向逐跳复检；
 配置 SEARCH_PROVIDER=bing_scrape 后，真实模式配合 --allow-network 会先搜索候选再读取正文；未配置时明确禁用（不会假装搜过）。
-完整说明见`docs/EXECUTION_STATUS.md`历史分区与[实施日志](docs/IMPLEMENTATION_LOG.md)。
 
 ```powershell
 # B5：研究写作链（带可核查引用的报告；默认Mock下请在真实模式前使用真实模型或桩评测）
@@ -132,7 +130,6 @@ B2已接入统一任务入口与根账本。Web可设置调用次数、输出Tok
 ```
 链的每条断言都带 [E-编号]，可在 evidence.json 找到来源与原文定位；审校先由程序检查
 引用/章节/覆盖，再由模型检查支持关系；最多修订 2 轮并保留全部版本。
-说明与限制见`docs/EXECUTION_STATUS.md`历史分区与[实施日志](docs/IMPLEMENTATION_LOG.md)。
 
 ```powershell
 # S6-05 对齐：任务硬约束（必需章节/禁止表述/关键事实）由链内程序层复验
@@ -152,14 +149,12 @@ Web 表单同一位置可填写这三个字段（每行一条）。
 # 状态库：workspaces/state.sqlite（任务/会话/审批/操作账本）
 # 阶段检查点：workspaces/jobs/<job_id>/stage_*.json —— 产物先落盘、状态后提交
 ```
-S4 说明与限制见`docs/EXECUTION_STATUS.md`历史分区与[实施日志](docs/IMPLEMENTATION_LOG.md)。
 
 ```powershell
 # S5：页面研究任务（Mock 离线演示不能产出链式结构化内容，会明确失败；真实模式需 .env）
 .venv\Scripts\python -m src.interfaces.web.workbench --port 8765
 # → 表单流程选“研究写作链”→ 任务详情页跟踪进度/停止/恢复，正文 [E-编号] 引用点开证据原文定位
 ```
-S5 说明与限制见`docs/EXECUTION_STATUS.md`历史分区与[实施日志](docs/IMPLEMENTATION_LOG.md)。
 
 ```powershell
 # S6：业务评测（真实模式需 .env；缺Key整批 not_executed，不拿 Mock 顶替）
@@ -177,7 +172,6 @@ S5 说明与限制见`docs/EXECUTION_STATUS.md`历史分区与[实施日志](doc
 .venv\Scripts\python -m src.ops.verify
 .venv\Scripts\python -m pip install -r requirements.lock.txt
 ```
-S6 说明与限制见`docs/EXECUTION_STATUS.md`历史分区与[实施日志](docs/IMPLEMENTATION_LOG.md)。
 
 ```powershell
 # 只检查配置，不发送模型请求
@@ -257,18 +251,9 @@ S6 说明与限制见`docs/EXECUTION_STATUS.md`历史分区与[实施日志](doc
 
 ## 文档地图
 
-- `docs/PROJECT_MASTER_PLAN.md`：**唯一开发总计划**——整体目标、完整范围、48 个开发步骤、功能冻结门槛、12 个整体测试与优化步骤。
-- `docs/OPTIMIZATION_BACKLOG.md`：**集中优化待办**——非阻塞质量/效率/体验问题，D 完成后在 Q 阶段处理。
 
-- `docs/PRACTICAL_RESEARCH_WRITING_PLAN.md`：**首个落地场景说明**——资料整理/研究写作的输入、交付与 D/Q 对应关系，不代替整体目标。
-- `docs/IMPLEMENTATION_TRACKER.md`：**完整实施清单**——72项计划的当前状态、阶段顺序和未完成点。
-- `docs/IMPLEMENTATION_LOG.md`：**逐步实施日志**——每完成一步追加改动、验证证据、限制与下一步。
-- `docs/DYNAMIC_ORCHESTRATION_PLAN.md`：**完整编排接入设计**——六方式、嵌套派工、共享契约/预算/证据/恢复，功能完成后统一比较效果。
 - `docs/TRIAL_LOG_TEMPLATE.md`：**7 天个人试用日志模板**（S6-10，待真实执行）。
 - `docs/RESEARCH_WRITING_ACCEPTANCE.md`：**业务验收基线**——20个业务案例、10个故障案例、评分和模式边界；业务尚未执行。
-- `DEV_PLAN_LangGraph_Harness_From_Scratch.md`：**原始组件设计与学习记录**——保留 01～130、ADR 和实验背景；旧执行顺序已由新总计划替代。
-- `docs/EXECUTION_STATUS.md`：**执行状态总账**——当前阶段、代码基线与下一步；历史交付和测试证据分区保存。
-- `docs/RESUME_PARITY_PLAN.md`：**简历↔项目对照**——简历技术点逐条映射代码落点、实测读数与诚实边界（含复现命令）。
 - `docs/architecture.md`：分层架构 + 一次运行的数据流 + 设计决策
 - `docs/TECH_REPORT.md`：技术报告（里程碑验收映射 + 质量证据，测试计数每次生成时自动实测刷新）
 - `eval/reports/`：Benchmark 与最终实验报告（json + md）

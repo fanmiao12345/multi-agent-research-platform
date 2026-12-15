@@ -65,7 +65,11 @@ def build_manifest() -> dict:
 
 
 def validate_freeze() -> dict:
-    text = TRACKER.read_text(encoding="utf-8") if TRACKER.exists() else ""
+    policy = "所有 D 步骤必须为功能完成；待优化项只能属于 Q 阶段"
+    if not TRACKER.is_file():
+        return {"ok": False, "failures": [{"step": "tracker", "status": "缺少仅本地保留的实施跟踪表"}],
+                "policy": policy}
+    text = TRACKER.read_text(encoding="utf-8")
     failures = []
     for line in text.splitlines():
         if line.startswith("| D") and "|" in line:
@@ -74,8 +78,7 @@ def validate_freeze() -> dict:
                 status = cells[-1]
                 if not status.startswith("功能完成"):
                     failures.append({"step": cells[0], "status": status})
-    return {"ok": not failures, "failures": failures,
-            "policy": "所有 D 步骤必须为功能完成；待优化项只能属于 Q 阶段"}
+    return {"ok": not failures, "failures": failures, "policy": policy}
 
 
 def main():

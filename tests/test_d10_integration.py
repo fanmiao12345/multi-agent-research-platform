@@ -2,7 +2,7 @@
 """D10：安装恢复、MCP、冻结清单与候选版工具。"""
 from pathlib import Path
 
-from eval.freeze_manifest import build_manifest
+from eval import freeze_manifest
 from src.harness.state.db import StateDb
 from src.mcp.local_server import build_local_server
 from src.ops.backup import backup_workspace
@@ -32,7 +32,7 @@ def test_local_mcp_server_exposes_read_only_tools():
 
 
 def test_freeze_manifest_hashes_sources_and_dependencies():
-    manifest = build_manifest()
+    manifest = freeze_manifest.build_manifest()
     assert manifest["file_count"] > 20
     assert manifest["dependencies_sha256"]
     assert any(item["path"] == "src/application/orchestration/executor.py"
@@ -42,6 +42,14 @@ def test_freeze_manifest_hashes_sources_and_dependencies():
 def test_install_and_mcp_docs_exist():
     assert (ROOT / "docs" / "INSTALL_AND_RECOVERY.md").exists()
     assert (ROOT / "docs" / "MCP_USAGE.md").exists()
-    assert (ROOT / "docs" / "FEATURE_FREEZE.md").exists()
     assert (ROOT / "scripts" / "install.ps1").exists()
     assert (ROOT / "scripts" / "restore.ps1").exists()
+
+
+def test_freeze_validation_requires_local_tracker(monkeypatch, tmp_path):
+    monkeypatch.setattr(freeze_manifest, "TRACKER", tmp_path / "IMPLEMENTATION_TRACKER.md")
+
+    check = freeze_manifest.validate_freeze()
+
+    assert not check["ok"]
+    assert check["failures"][0]["step"] == "tracker"
